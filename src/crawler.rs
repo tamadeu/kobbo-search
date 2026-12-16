@@ -17,6 +17,7 @@ use crate::robots::RobotsCache;
 use crate::store::{FrontierItem, PageMeta, Store, now_ms};
 use crate::urlnorm;
 use crate::warc::{WarcResponse, WarcWriter};
+use crate::{simhash, sitemap};
 
 pub struct Crawler {
     cfg: CrawlConfig,
@@ -228,7 +229,7 @@ impl Crawler {
                 if !item.slotted {
                     let slot = self.reserve_slot(&host, self.cfg.per_host_delay_ms);
                     if slot > now_ms() {
-                        self.store.reschedule(&item.url, item.depth, slot)?;
+                        self.store.reschedule(&item.url, item.depth, slot, true)?;
                         continue;
                     }
                 }
@@ -257,7 +258,7 @@ impl Crawler {
         Ok(())
     }
 
-    async fn process(&self, item: FrontierItem, host: String) {
+    async fn process(self: &Arc<Self>, item: FrontierItem, host: String) {
         let started = Instant::now();
         let outcome = self.fetch_and_handle(&item, &host).await;
         let outcome = outcome.unwrap_or_else(|e| Outcome::error(0, format!("{e:#}")));
@@ -286,10 +287,17 @@ impl Crawler {
         }));
     }
 
-    async fn fetch_and_handle(&self, item: &FrontierItem, host: &str) -> Result<Outcome> {
+    async fn fetch_and_handle(
+        self: &Arc<Self>,
+        item: &FrontierItem,
+        host: &str,
+    ) -> Result<Outcome> {
         let url = &item.url;
 
-        let robots = self.robots.get(&self.http, &self.store, url).await;
+        let (robots, sitemaps) = self.robots.get(&self.http, &self.store, url).await;
+        if self.cfg.follow_sitemaps && !sitemaps.is_empty() {
+            tokio::spawn(self.clone().crawl_sitemaps(host.to_owned(), sitemaps));
+        }
         if let Some(d) = robots.crawl_delay() {
             let d = d.as_millis() as u64;
             if d > self.cfg.per_host_delay_ms {
@@ -398,17 +406,38 @@ impl Crawler {
         }
 
         // canonical diferente no mesmo host: indexa só a canônica
-        let mut is_duplicate = false;
+        let mut skip_reason = None;
         if let Some(canon) = &parsed.canonical {
             if *canon != final_url && canon.host_str() == final_url.host_str() {
-                is_duplicate = true;
+                skip_reason = Some("canonical aponta para outra URL");
                 self.store.enqueue_if_new(canon, item.depth)?;
             }
         }
 
+        let prev = self.store.get_page(&final_url)?;
         let lang = parsed.lang.clone().unwrap_or_default();
-        let should_index =
-            status.is_success() && !parsed.noindex && !is_duplicate && !parsed.text.is_empty();
+        if !status.is_success() {
+            skip_reason.get_or_insert("status não 2xx");
+        } else if parsed.noindex {
+            skip_reason.get_or_insert("noindex");
+        } else if parsed.text.is_empty() {
+            skip_reason.get_or_insert("sem texto");
+        }
+
+        // quase-duplicatas (mesmo conteúdo em outra URL)
+        let page_simhash = simhash::simhash(&parsed.text);
+        if skip_reason.is_none() {
+            if let Some(h) = page_simhash {
+                if self.store.find_near_duplicate(&final_url, h)?.is_some() {
+                    skip_reason = Some("quase duplicada de outra página");
+                } else {
+                    self.store
+                        .put_simhash(&final_url, h, prev.as_ref().and_then(|p| p.simhash))?;
+                }
+            }
+        }
+
+        let should_index = skip_reason.is_none();
         if should_index {
             self.indexer.upsert(&IndexDoc {
                 url: final_url.as_str(),
@@ -419,6 +448,17 @@ impl Crawler {
                 lang: &lang,
                 fetched_at: chrono::Utc::now().timestamp(),
             })?;
+        } else if prev.is_some() {
+            // estava no índice e deixou de valer
+            self.indexer.delete(final_url.as_str());
+        }
+
+        // recrawl adaptativo: mudou → volta mais cedo; igual → espaça
+        let content_hash = xxhash_rust::xxh3::xxh3_64(parsed.text.as_bytes());
+        let recrawl_secs = self.next_recrawl_secs(prev.as_ref(), content_hash, status.as_u16());
+        if let Some(secs) = recrawl_secs {
+            self.store
+                .reschedule(&final_url, item.depth, now_ms() + secs * 1000, false)?;
         }
 
         self.store.put_page(
@@ -433,9 +473,20 @@ impl Crawler {
                 warc_file,
                 warc_offset,
                 out_links: parsed.links.len(),
+                depth: item.depth,
+                simhash: page_simhash,
+                content_hash: Some(content_hash),
+                recrawl_secs,
             },
         )?;
 
+        let mut error = String::new();
+        if truncated {
+            error.push_str("corpo truncado");
+        }
+        if let Some(r) = skip_reason {
+            debug!(url = %final_url, motivo = r, "não indexada");
+        }
         Ok(Outcome {
             status: status.as_u16(),
             bytes: body.len() as u64,
@@ -443,12 +494,83 @@ impl Crawler {
             lang,
             out_links: parsed.links.len() as u32,
             indexed: should_index,
-            error: if truncated {
-                "corpo truncado".into()
-            } else {
-                String::new()
-            },
+            error,
         })
+    }
+
+    /// Próximo intervalo de recrawl em segundos (`None` = não buscar de novo).
+    fn next_recrawl_secs(
+        &self,
+        prev: Option<&PageMeta>,
+        content_hash: u64,
+        status: u16,
+    ) -> Option<u64> {
+        if self.cfg.recrawl_days <= 0.0 {
+            return None;
+        }
+        let day = 86_400.0;
+        let min = self.cfg.recrawl_min_days * day;
+        let max = self.cfg.recrawl_max_days.max(self.cfg.recrawl_min_days) * day;
+        match status {
+            200..=299 => {}
+            500..=599 => return Some(min as u64), // instabilidade: tenta de novo
+            _ => return None,                     // 3xx final, 404, 410…: não volta
+        }
+        let secs = match prev.and_then(|p| Some((p.recrawl_secs?, p.content_hash?))) {
+            Some((last, old_hash)) if old_hash != content_hash => last as f64 / 2.0,
+            Some((last, _)) => last as f64 * 2.0,
+            None => self.cfg.recrawl_days * day,
+        };
+        Some(secs.clamp(min, max) as u64)
+    }
+
+    /// Baixa os sitemaps do host e coloca as URLs na fronteira.
+    async fn crawl_sitemaps(self: Arc<Self>, host: String, initial: Vec<String>) {
+        const MAX_FILES: usize = 50;
+        let mut queue: Vec<String> = initial.into_iter().take(5).collect();
+        let mut fetched = 0usize;
+        let mut accepted = 0usize;
+        while let Some(sm) = queue.pop() {
+            if fetched >= MAX_FILES
+                || accepted >= self.cfg.sitemap_max_urls
+                || self.stop.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            fetched += 1;
+            tokio::time::sleep(Duration::from_millis(self.cfg.per_host_delay_ms)).await;
+            let parsed = match sitemap::fetch(&self.http, &sm).await {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!(sitemap = sm, "sitemap falhou: {e:#}");
+                    continue;
+                }
+            };
+            for loc in parsed.locs {
+                if parsed.is_index {
+                    if queue.len() + fetched < MAX_FILES {
+                        queue.push(loc);
+                    }
+                    continue;
+                }
+                let Some(u) = urlnorm::parse_and_normalize(&loc) else {
+                    continue;
+                };
+                // o protocolo de sitemaps só vale para URLs do próprio host
+                if u.host_str() != Some(host.as_str()) {
+                    continue;
+                }
+                if self.store.enqueue_if_new(&u, 1).unwrap_or(false) {
+                    accepted += 1;
+                    if accepted >= self.cfg.sitemap_max_urls {
+                        break;
+                    }
+                }
+            }
+        }
+        if accepted > 0 {
+            info!(host, arquivos = fetched, novas = accepted, "sitemaps lidos");
+        }
     }
 }
 

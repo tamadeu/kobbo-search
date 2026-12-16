@@ -6,6 +6,8 @@ mod parse;
 mod rank;
 mod robots;
 mod server;
+mod simhash;
+mod sitemap;
 mod store;
 mod urlnorm;
 mod warc;
@@ -104,6 +106,11 @@ async fn main() -> Result<()> {
             for (cf, n) in store.stats()? {
                 println!("{cf:<10} ~{n}");
             }
+            let (total, ready) = store.frontier_counts()?;
+            println!(
+                "\nfronteira: {total} URLs ({ready} prontas agora, {} agendadas)",
+                total - ready
+            );
         }
     }
     Ok(())

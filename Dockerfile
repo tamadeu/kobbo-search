@@ -20,6 +20,7 @@ COPY --from=build /app/target/release/kobbo-search /usr/local/bin/kobbo-search
 USER kobbo
 ENV DATA_DIR=/data RUST_LOG=info
 VOLUME ["/data"]
+EXPOSE 8080
 # tini repassa o SIGTERM do Docker: o crawler fecha o WARC, faz commit do índice e sai limpo
 ENTRYPOINT ["/usr/bin/tini", "--", "kobbo-search"]
 CMD ["crawl"]

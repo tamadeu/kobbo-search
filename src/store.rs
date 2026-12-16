@@ -7,6 +7,7 @@
 //!                O bit 0x80 marca itens que já têm um horário reservado no host.
 //! - `pages`    : url_key(16B) -> PageMeta (JSON)    — metadados da última busca
 //! - `robots`   : host -> fetched_at(8B) + status(2B) + corpo do robots.txt
+//! - `simhash`  : banda(1B) + valor da banda(2B BE) + url_key(16B) -> simhash(8B)
 
 use anyhow::{Context, Result};
 use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch};
@@ -16,12 +17,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
+use crate::simhash;
 use crate::urlnorm::url_key;
 
 const CF_SEEN: &str = "seen";
 const CF_FRONTIER: &str = "frontier";
 const CF_PAGES: &str = "pages";
 const CF_ROBOTS: &str = "robots";
+const CF_SIMHASH: &str = "simhash";
+const ALL_CFS: [&str; 5] = [CF_SEEN, CF_FRONTIER, CF_PAGES, CF_ROBOTS, CF_SIMHASH];
+/// Limite de candidatas lidas por banda (bandas muito populares são cortadas).
+const SIMHASH_SCAN_LIMIT: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageMeta {
@@ -34,6 +40,16 @@ pub struct PageMeta {
     pub warc_file: Option<String>,
     pub warc_offset: Option<u64>,
     pub out_links: usize,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub simhash: Option<u64>,
+    /// Hash do texto extraído, para saber se a página mudou no recrawl
+    #[serde(default)]
+    pub content_hash: Option<u64>,
+    /// Intervalo de recrawl atual (s)
+    #[serde(default)]
+    pub recrawl_secs: Option<u64>,
 }
 
 pub struct FrontierItem {
@@ -74,7 +90,7 @@ impl Store {
                 .unwrap_or(2),
         );
 
-        let cfs = [CF_SEEN, CF_FRONTIER, CF_PAGES, CF_ROBOTS].map(|name| {
+        let cfs = ALL_CFS.map(|name| {
             let mut o = Options::default();
             o.set_compression_type(rocksdb::DBCompressionType::Lz4);
             ColumnFamilyDescriptor::new(name, o)
@@ -133,12 +149,13 @@ impl Store {
         Ok(())
     }
 
-    /// Devolve uma URL à fronteira com horário reservado em `ready_at_ms`.
-    pub fn reschedule(&self, url: &Url, depth: u8, ready_at_ms: u64) -> Result<()> {
+    /// Devolve uma URL à fronteira para `ready_at_ms`. `slotted` indica que o horário
+    /// já foi reservado na agenda do host (politeness); recrawls usam `false`.
+    pub fn reschedule(&self, url: &Url, depth: u8, ready_at_ms: u64, slotted: bool) -> Result<()> {
         self.db.put_cf(
             self.cf(CF_FRONTIER),
             self.frontier_key(ready_at_ms),
-            Self::frontier_value(url, depth, true),
+            Self::frontier_value(url, depth, slotted),
         )?;
         Ok(())
     }
@@ -182,6 +199,62 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_page(&self, url: &Url) -> Result<Option<PageMeta>> {
+        Ok(self
+            .db
+            .get_pinned_cf(self.cf(CF_PAGES), url_key(url))?
+            .and_then(|v| serde_json::from_slice(&v).ok()))
+    }
+
+    fn simhash_key(band_idx: usize, h: u64, key: &[u8; 16]) -> [u8; 19] {
+        let mut k = [0u8; 19];
+        k[0] = band_idx as u8;
+        k[1..3].copy_from_slice(&simhash::band(h, band_idx).to_be_bytes());
+        k[3..].copy_from_slice(key);
+        k
+    }
+
+    /// Procura outra URL com simhash a no máximo `MAX_DISTANCE` bits deste.
+    pub fn find_near_duplicate(&self, url: &Url, h: u64) -> Result<Option<[u8; 16]>> {
+        let own = url_key(url);
+        let cf = self.cf(CF_SIMHASH);
+        for b in 0..simhash::BANDS {
+            let prefix = &Self::simhash_key(b, h, &[0; 16])[..3];
+            let iter = self
+                .db
+                .iterator_cf(cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
+            for entry in iter.take(SIMHASH_SCAN_LIMIT) {
+                let (k, v) = entry?;
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                let other: [u8; 16] = k[3..19].try_into()?;
+                let other_h = u64::from_be_bytes(v[..8].try_into()?);
+                if other != own && simhash::distance(h, other_h) <= simhash::MAX_DISTANCE {
+                    return Ok(Some(other));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Registra o simhash da URL (e remove o anterior, se mudou).
+    pub fn put_simhash(&self, url: &Url, h: u64, previous: Option<u64>) -> Result<()> {
+        let key = url_key(url);
+        let cf = self.cf(CF_SIMHASH);
+        let mut batch = WriteBatch::default();
+        if let Some(old) = previous.filter(|o| *o != h) {
+            for b in 0..simhash::BANDS {
+                batch.delete_cf(cf, Self::simhash_key(b, old, &key));
+            }
+        }
+        for b in 0..simhash::BANDS {
+            batch.put_cf(cf, Self::simhash_key(b, h, &key), h.to_be_bytes());
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
     pub fn get_robots(&self, host: &str) -> Result<Option<RobotsRecord>> {
         Ok(self
             .db
@@ -206,7 +279,7 @@ impl Store {
 
     /// Contagem aproximada de chaves por column family.
     pub fn stats(&self) -> Result<Vec<(&'static str, u64)>> {
-        [CF_SEEN, CF_FRONTIER, CF_PAGES, CF_ROBOTS]
+        ALL_CFS
             .into_iter()
             .map(|name| {
                 let n = self
@@ -218,8 +291,25 @@ impl Store {
             .collect()
     }
 
+    /// Contagem exata da fronteira: (total, prontas agora). Varre a CF inteira.
+    pub fn frontier_counts(&self) -> Result<(u64, u64)> {
+        let now = now_ms();
+        let (mut total, mut ready) = (0u64, 0u64);
+        for entry in self
+            .db
+            .iterator_cf(self.cf(CF_FRONTIER), IteratorMode::Start)
+        {
+            let (k, _) = entry?;
+            total += 1;
+            if u64::from_be_bytes(k[..8].try_into()?) <= now {
+                ready += 1;
+            }
+        }
+        Ok((total, ready))
+    }
+
     pub fn flush(&self) -> Result<()> {
-        for name in [CF_SEEN, CF_FRONTIER, CF_PAGES, CF_ROBOTS] {
+        for name in ALL_CFS {
             self.db.flush_cf(self.cf(name))?;
         }
         Ok(())
@@ -245,12 +335,34 @@ mod tests {
 
         assert!(!items[0].slotted);
 
-        s.reschedule(&a, 1, now_ms() + 60_000).unwrap();
+        s.reschedule(&a, 1, now_ms() + 60_000, true).unwrap();
         assert!(s.pop_ready(10).unwrap().is_empty(), "ainda não está pronta");
 
-        s.reschedule(&a, 3, now_ms()).unwrap();
+        s.reschedule(&a, 3, now_ms(), true).unwrap();
         let items = s.pop_ready(10).unwrap();
         assert!(items[0].slotted);
         assert_eq!(items[0].depth, 3);
+    }
+
+    #[test]
+    fn simhash_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = Url::parse("https://a.com.br/1").unwrap();
+        let b = Url::parse("https://a.com.br/2").unwrap();
+        let h = 0xDEAD_BEEF_CAFE_F00D_u64;
+        s.put_simhash(&a, h, None).unwrap();
+        assert!(
+            s.find_near_duplicate(&a, h).unwrap().is_none(),
+            "não é duplicata de si mesma"
+        );
+        assert_eq!(
+            s.find_near_duplicate(&b, h ^ 0b101).unwrap(),
+            Some(url_key(&a))
+        );
+        assert!(s.find_near_duplicate(&b, !h).unwrap().is_none());
+        // trocar o hash remove o antigo
+        s.put_simhash(&a, !h, Some(h)).unwrap();
+        assert!(s.find_near_duplicate(&b, h).unwrap().is_none());
     }
 }

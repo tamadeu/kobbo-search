@@ -131,6 +131,14 @@ impl Indexer {
         Ok(())
     }
 
+    /// Remove a URL do índice (ex: virou noindex, 404 ou duplicata).
+    pub fn delete(&self, url: &str) {
+        self.writer
+            .lock()
+            .unwrap()
+            .delete_term(Term::from_field_text(self.fields.url, url));
+    }
+
     pub fn commit(&self) -> Result<()> {
         self.writer.lock().unwrap().commit()?;
         Ok(())

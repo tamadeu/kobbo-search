@@ -74,13 +74,20 @@ impl RobotsCache {
         }
     }
 
-    pub async fn get(&self, client: &reqwest::Client, store: &Store, url: &Url) -> Arc<HostRobots> {
+    /// Regras do host. Na segunda posição vêm os sitemaps declarados, só quando o
+    /// robots.txt acabou de ser baixado (para não reprocessar a cada página).
+    pub async fn get(
+        &self,
+        client: &reqwest::Client,
+        store: &Store,
+        url: &Url,
+    ) -> (Arc<HostRobots>, Vec<String>) {
         let origin = url.origin().ascii_serialization();
         let now = now_ms();
 
         if let Some(h) = self.mem.lock().unwrap().get(&origin) {
             if h.expires_at_ms > now {
-                return h.clone();
+                return (h.clone(), vec![]);
             }
         }
 
@@ -89,7 +96,7 @@ impl RobotsCache {
             if h.expires_at_ms > now {
                 let h = Arc::new(h);
                 self.mem.lock().unwrap().insert(origin, h.clone());
-                return h;
+                return (h, vec![]);
             }
         }
 
@@ -97,8 +104,12 @@ impl RobotsCache {
         debug!(origin, status = rec.status, "robots.txt");
         let _ = store.put_robots(&origin, &rec);
         let h = Arc::new(self.build(&rec));
+        let sitemaps = match &h.rules {
+            Rules::Parsed(r) => r.sitemaps.clone(),
+            _ => vec![],
+        };
         self.mem.lock().unwrap().insert(origin, h.clone());
-        h
+        (h, sitemaps)
     }
 }
 
