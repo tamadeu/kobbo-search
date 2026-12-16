@@ -1,3 +1,4 @@
+mod admin;
 mod clickhouse;
 mod config;
 mod crawler;
@@ -100,7 +101,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &storage.index_path(),
                 rank::HostRanks::load(storage.hostrank_path()),
             )?;
-            server::serve(&addr, std::sync::Arc::new(svc)).await?;
+            server::serve(&addr, std::sync::Arc::new(svc), None).await?;
         }
         Command::Rank {
             storage,

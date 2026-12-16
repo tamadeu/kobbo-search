@@ -50,6 +50,28 @@ Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obriga
 melhores são reordenados por `bm25 × (1 + 0,3 × ln(1 + hostrank))`, onde hostrank é o
 PageRank do host normalizado (média 1).
 
+## Área admin
+
+Em `/admin`, protegida pela variável `ADMIN_PASSWORD` (sem ela, a área fica desligada).
+Use uma senha longa: o login fica no mesmo domínio público da busca.
+
+- **Painel** ao vivo (atualiza a cada 5s): páginas buscadas, taxa, indexadas, documentos no
+  índice, erros, requisições em andamento, fronteira (total e prontas), WARCs pendentes
+- **Controles**: pausar/retomar o crawl (o estado sobrevive a restart), recalcular o HostRank,
+  commit do índice
+- **Sementes**: cole URLs, uma por linha
+- **Remover URL** do índice
+- **Hosts**: bloquear um domínio (e subdomínios). O crawler para de visitar e as páginas saem do
+  índice na hora. Dá para liberar depois
+- **Atividade**: últimas 300 URLs buscadas, com filtro de erros
+- **Busca de depuração**: resultados com score, BM25 e HostRank lado a lado
+
+Os controles do crawler só existem quando a API roda dentro do `crawl` (`HTTP_ADDR`). No
+comando `serve` ficam o total do índice e a busca de depuração.
+
+Sessão em memória (cookie `HttpOnly`, `SameSite=Strict`, `Secure` atrás de HTTPS): um redeploy
+desloga. A página tem `noindex`.
+
 ## Deploy no Dokploy
 
 1. **Application** apontando para este repositório, build por `Dockerfile`.
@@ -58,7 +80,7 @@ PageRank do host normalizado (média 1).
    - `S3_ACCESS_KEY` / `S3_SECRET_KEY`: crie no console do RustFS uma access key só para o crawler, com acesso apenas ao bucket `kobbo-search-warc`.
    - `S3_ENDPOINT` e `CLICKHOUSE_URL`: prefira o nome interno do serviço na rede do Swarm (ex: `http://armazenamento-clickhouse-5ibuz3:8123`). Assim o tráfego não passa pela internet.
 4. **ClickHouse** (opcional): rode `sql/clickhouse.sql` uma vez.
-5. **Domínio** (opcional): defina `HTTP_ADDR=0.0.0.0:8080` e aponte um domínio para a porta 8080.
+5. **Domínio** (opcional): defina `HTTP_ADDR=0.0.0.0:8080` e aponte um domínio para a porta 8080. Para o admin, defina também `ADMIN_PASSWORD`.
 6. Escale para **1 réplica**: o RocksDB e o índice aceitam um único processo escritor por volume.
 
 O container trata `SIGTERM`: termina as requisições em andamento, fecha e envia o WARC, faz commit do índice e sai.

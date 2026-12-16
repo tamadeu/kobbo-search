@@ -1,9 +1,10 @@
 //! Laço principal: fronteira → politeness por host → robots → fetch → WARC → parse → índice.
 
 use anyhow::Result;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -33,6 +34,68 @@ pub struct Crawler {
     indexed: AtomicU64,
     errors: AtomicU64,
     stop: AtomicBool,
+    paused: AtomicBool,
+    in_flight: AtomicU64,
+    started: Instant,
+    started_at: String,
+    recent: Mutex<VecDeque<RecentFetch>>,
+    blocked: RwLock<HashSet<String>>,
+    frontier_cache: Mutex<Option<(Instant, (u64, u64))>>,
+    rank_running: AtomicBool,
+}
+
+const RECENT_MAX: usize = 300;
+const META_PAUSED: &str = "paused";
+
+/// Uma busca recente, para o painel admin.
+#[derive(Clone, Serialize)]
+pub struct RecentFetch {
+    pub ts: String,
+    pub url: String,
+    pub host: String,
+    pub status: u16,
+    pub depth: u8,
+    pub ms: u32,
+    pub bytes: u64,
+    pub indexed: bool,
+    pub error: String,
+}
+
+#[derive(Serialize)]
+pub struct CrawlerStats {
+    pub version: &'static str,
+    pub started_at: String,
+    pub uptime_secs: u64,
+    pub paused: bool,
+    pub pages: u64,
+    pub indexed: u64,
+    pub errors: u64,
+    pub in_flight: u64,
+    pub max_concurrency: usize,
+    pub pages_per_sec: f64,
+    pub index_docs: u64,
+    pub warc_pending_files: usize,
+    pub warc_pending_bytes: u64,
+    pub s3_enabled: bool,
+    pub clickhouse_enabled: bool,
+    pub blocked_hosts: usize,
+    pub rank_running: bool,
+}
+
+#[derive(Serialize)]
+pub struct ConfigView {
+    pub user_agent: String,
+    pub max_concurrency: usize,
+    pub per_host_delay_ms: u64,
+    pub max_depth: u8,
+    pub allowed_host_suffixes: Vec<String>,
+    pub recrawl_days: f64,
+    pub recrawl_min_days: f64,
+    pub recrawl_max_days: f64,
+    pub follow_sitemaps: bool,
+    pub rank_every_secs: u64,
+    pub s3_bucket: String,
+    pub data_dir: String,
 }
 
 struct Outcome {
@@ -78,6 +141,11 @@ impl Crawler {
         let indexer = Indexer::open(&cfg.storage.index_path())?;
         let ch = ClickHouse::start(&cfg.clickhouse, http.clone());
         let robots = RobotsCache::new(cfg.robots_agent.clone());
+        let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
+        let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
+        if paused {
+            warn!("crawler iniciou PAUSADO (retome pelo admin)");
+        }
 
         Ok(Arc::new(Self {
             cfg,
@@ -92,7 +160,163 @@ impl Crawler {
             indexed: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
+            in_flight: AtomicU64::new(0),
+            started: Instant::now(),
+            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            recent: Mutex::new(VecDeque::with_capacity(RECENT_MAX)),
+            blocked: RwLock::new(blocked),
+            frontier_cache: Mutex::new(None),
+            rank_running: AtomicBool::new(false),
         }))
+    }
+
+    // ---------- controles usados pela área admin ----------
+
+    pub fn stats(&self, index_docs: u64) -> CrawlerStats {
+        let pages = self.pages.load(Ordering::Relaxed);
+        let up = self.started.elapsed();
+        let (wf, wb) = self.warc.pending();
+        CrawlerStats {
+            version: env!("CARGO_PKG_VERSION"),
+            started_at: self.started_at.clone(),
+            uptime_secs: up.as_secs(),
+            paused: self.paused.load(Ordering::Relaxed),
+            pages,
+            indexed: self.indexed.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            max_concurrency: self.cfg.max_concurrency,
+            pages_per_sec: pages as f64 / up.as_secs_f64().max(1.0),
+            index_docs,
+            warc_pending_files: wf,
+            warc_pending_bytes: wb,
+            s3_enabled: self.warc.uploads_enabled(),
+            clickhouse_enabled: self.ch.enabled(),
+            blocked_hosts: self.blocked.read().unwrap().len(),
+            rank_running: self.rank_running.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn config_view(&self) -> ConfigView {
+        let c = &self.cfg;
+        ConfigView {
+            user_agent: c.user_agent.clone(),
+            max_concurrency: c.max_concurrency,
+            per_host_delay_ms: c.per_host_delay_ms,
+            max_depth: c.max_depth,
+            allowed_host_suffixes: c.allowed_host_suffixes.clone(),
+            recrawl_days: c.recrawl_days,
+            recrawl_min_days: c.recrawl_min_days,
+            recrawl_max_days: c.recrawl_max_days,
+            follow_sitemaps: c.follow_sitemaps,
+            rank_every_secs: c.rank_every_secs,
+            s3_bucket: c.s3.s3_bucket.clone(),
+            data_dir: c.storage.data_dir.display().to_string(),
+        }
+    }
+
+    /// Fronteira (total, prontas). A contagem varre a CF, então fica em cache por 60s.
+    pub fn frontier_counts(&self) -> (u64, u64) {
+        let mut cache = self.frontier_cache.lock().unwrap();
+        if let Some((at, v)) = *cache {
+            if at.elapsed() < Duration::from_secs(60) {
+                return v;
+            }
+        }
+        let v = self.store.frontier_counts().unwrap_or((0, 0));
+        *cache = Some((Instant::now(), v));
+        v
+    }
+
+    pub fn recent(&self, limit: usize, errors_only: bool) -> Vec<RecentFetch> {
+        self.recent
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|r| !errors_only || !r.error.is_empty() || r.status >= 400)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.store
+            .put_meta(META_PAUSED, if paused { b"1" } else { b"0" })?;
+        info!(paused, "estado do crawler alterado pelo admin");
+        Ok(())
+    }
+
+    pub fn is_blocked(&self, host: &str) -> bool {
+        let b = self.blocked.read().unwrap();
+        // bloqueia também subdomínios: bloquear "site.com.br" pega "www.site.com.br"
+        b.contains(host) || b.iter().any(|h| host.ends_with(&format!(".{h}")))
+    }
+
+    pub fn blocked_hosts(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.blocked.read().unwrap().iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// Bloqueia (ou libera) um host. Ao bloquear, remove as páginas dele do índice.
+    pub fn set_host_blocked(&self, host: &str, blocked: bool) -> Result<()> {
+        let host = host.trim().trim_start_matches("www.").to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(());
+        }
+        self.store.set_blocked(&host, blocked)?;
+        if blocked {
+            self.blocked.write().unwrap().insert(host.clone());
+            self.indexer.delete_host(&host);
+            self.indexer.delete_host(&format!("www.{host}"));
+            self.indexer.commit()?;
+        } else {
+            self.blocked.write().unwrap().remove(&host);
+        }
+        info!(host, blocked, "host alterado pelo admin");
+        Ok(())
+    }
+
+    pub fn remove_url(&self, raw: &str) -> Result<bool> {
+        let Some(u) = urlnorm::parse_and_normalize(raw) else {
+            return Ok(false);
+        };
+        self.indexer.delete(u.as_str());
+        self.indexer.commit()?;
+        Ok(true)
+    }
+
+    pub fn commit_index(&self) -> Result<()> {
+        self.indexer.commit()
+    }
+
+    /// Dispara o HostRank em segundo plano. Retorna false se não há ClickHouse ou já roda.
+    pub fn trigger_rank(self: &Arc<Self>) -> bool {
+        if !self.ch.enabled() || self.rank_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.run_rank().await;
+        });
+        true
+    }
+
+    async fn run_rank(&self) {
+        self.rank_running.store(true, Ordering::SeqCst);
+        if let Err(e) = crate::rank::compute_from_clickhouse(
+            &self.cfg.clickhouse,
+            &self.http,
+            &self.cfg.storage.hostrank_path(),
+        )
+        .await
+        {
+            warn!("HostRank falhou: {e:#}");
+        }
+        self.rank_running.store(false, Ordering::SeqCst);
     }
 
     pub fn request_stop(&self) {
@@ -155,8 +379,9 @@ impl Crawler {
                 &self.cfg.storage.index_path(),
                 HostRanks::load(self.cfg.storage.hostrank_path()),
             )?;
+            let me = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = crate::server::serve(&addr, Arc::new(svc)).await {
+                if let Err(e) = crate::server::serve(&addr, Arc::new(svc), Some(me)).await {
                     warn!("servidor HTTP parou: {e:#}");
                 }
             });
@@ -169,14 +394,8 @@ impl Crawler {
                 // primeira rodada depois de 10 min, para já existir algum grafo
                 tokio::time::sleep(Duration::from_secs(600.min(me.cfg.rank_every_secs))).await;
                 loop {
-                    if let Err(e) = crate::rank::compute_from_clickhouse(
-                        &me.cfg.clickhouse,
-                        &me.http,
-                        &me.cfg.storage.hostrank_path(),
-                    )
-                    .await
-                    {
-                        warn!("HostRank falhou: {e:#}");
+                    if !me.rank_running.swap(true, Ordering::SeqCst) {
+                        me.run_rank().await;
                     }
                     tokio::time::sleep(Duration::from_secs(me.cfg.rank_every_secs)).await;
                 }
@@ -211,6 +430,11 @@ impl Crawler {
                 last_gc = Instant::now();
             }
 
+            if self.paused.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+
             let free = sem.available_permits();
             if free == 0 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -226,6 +450,9 @@ impl Crawler {
                 let Some(host) = item.url.host_str().map(str::to_owned) else {
                     continue;
                 };
+                if self.is_blocked(&host) {
+                    continue; // sai da fronteira de vez
+                }
                 if !item.slotted {
                     let slot = self.reserve_slot(&host, self.cfg.per_host_delay_ms);
                     if slot > now_ms() {
@@ -260,7 +487,9 @@ impl Crawler {
 
     async fn process(self: &Arc<Self>, item: FrontierItem, host: String) {
         let started = Instant::now();
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
         let outcome = self.fetch_and_handle(&item, &host).await;
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
         let outcome = outcome.unwrap_or_else(|e| Outcome::error(0, format!("{e:#}")));
 
         self.pages.fetch_add(1, Ordering::Relaxed);
@@ -270,6 +499,23 @@ impl Crawler {
         }
         if outcome.indexed {
             self.indexed.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if recent.len() >= RECENT_MAX {
+                recent.pop_front();
+            }
+            recent.push_back(RecentFetch {
+                ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                url: item.url.to_string(),
+                host: host.clone(),
+                status: outcome.status,
+                depth: item.depth,
+                ms: started.elapsed().as_millis() as u32,
+                bytes: outcome.bytes,
+                indexed: outcome.indexed,
+                error: outcome.error.clone(),
+            });
         }
         self.ch.send(Row::Crawl(CrawlLogRow {
             ts: ts_now(),
@@ -391,6 +637,7 @@ impl Crawler {
         for link in &parsed.links {
             if next_depth <= self.cfg.max_depth
                 && urlnorm::host_allowed(link, &self.cfg.allowed_host_suffixes)
+                && !self.is_blocked(link.host_str().unwrap_or_default())
             {
                 self.store.enqueue_if_new(link, next_depth)?;
             }

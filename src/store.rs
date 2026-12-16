@@ -8,6 +8,8 @@
 //! - `pages`    : url_key(16B) -> PageMeta (JSON)    — metadados da última busca
 //! - `robots`   : host -> fetched_at(8B) + status(2B) + corpo do robots.txt
 //! - `simhash`  : banda(1B) + valor da banda(2B BE) + url_key(16B) -> simhash(8B)
+//! - `blocked`  : host -> ()                         — hosts bloqueados pelo admin
+//! - `meta`     : chave -> valor                     — estado do crawler (ex: pausado)
 
 use anyhow::{Context, Result};
 use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch};
@@ -25,7 +27,17 @@ const CF_FRONTIER: &str = "frontier";
 const CF_PAGES: &str = "pages";
 const CF_ROBOTS: &str = "robots";
 const CF_SIMHASH: &str = "simhash";
-const ALL_CFS: [&str; 5] = [CF_SEEN, CF_FRONTIER, CF_PAGES, CF_ROBOTS, CF_SIMHASH];
+const CF_BLOCKED: &str = "blocked";
+const CF_META: &str = "meta";
+const ALL_CFS: [&str; 7] = [
+    CF_SEEN,
+    CF_FRONTIER,
+    CF_PAGES,
+    CF_ROBOTS,
+    CF_SIMHASH,
+    CF_BLOCKED,
+    CF_META,
+];
 /// Limite de candidatas lidas por banda (bandas muito populares são cortadas).
 const SIMHASH_SCAN_LIMIT: usize = 256;
 
@@ -252,6 +264,31 @@ impl Store {
             batch.put_cf(cf, Self::simhash_key(b, h, &key), h.to_be_bytes());
         }
         self.db.write(batch)?;
+        Ok(())
+    }
+
+    pub fn blocked_hosts(&self) -> Result<Vec<String>> {
+        self.db
+            .iterator_cf(self.cf(CF_BLOCKED), IteratorMode::Start)
+            .map(|e| Ok(String::from_utf8_lossy(&e?.0).into_owned()))
+            .collect()
+    }
+
+    pub fn set_blocked(&self, host: &str, blocked: bool) -> Result<()> {
+        if blocked {
+            self.db.put_cf(self.cf(CF_BLOCKED), host.as_bytes(), [])?;
+        } else {
+            self.db.delete_cf(self.cf(CF_BLOCKED), host.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get_cf(self.cf(CF_META), key.as_bytes())?)
+    }
+
+    pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.db.put_cf(self.cf(CF_META), key.as_bytes(), value)?;
         Ok(())
     }
 

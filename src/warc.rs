@@ -187,6 +187,21 @@ impl WarcWriter {
         Ok(())
     }
 
+    /// Arquivos fechados aguardando upload: (quantidade, bytes).
+    pub fn pending(&self) -> (usize, u64) {
+        fs::read_dir(&self.ready_dir)
+            .map(|d| {
+                d.flatten().fold((0, 0), |(n, b), e| {
+                    (n + 1, b + e.metadata().map(|m| m.len()).unwrap_or(0))
+                })
+            })
+            .unwrap_or((0, 0))
+    }
+
+    pub fn uploads_enabled(&self) -> bool {
+        self.uploader.is_some()
+    }
+
     /// Fecha o arquivo atual e envia o que estiver pendente (usado no shutdown).
     pub async fn finish(&self) -> Result<()> {
         let current = self.current.lock().unwrap().take();

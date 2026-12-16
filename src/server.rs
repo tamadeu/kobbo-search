@@ -3,9 +3,10 @@
 //! GET /                 página de busca (HTML renderizado no servidor, sem JS)
 //! GET /api/search?q=    JSON: { query, total, offset, took_ms, hits[] }
 //! GET /healthz          { ok, docs }
+//! /admin/*              área admin (ver admin.rs)
 
 use anyhow::Result;
-use axum::extract::{Query, State};
+use axum::extract::{FromRef, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -14,6 +15,8 @@ use serde::Deserialize;
 use std::sync::Arc;
 use tracing::{error, info};
 
+use crate::admin::AdminAuth;
+use crate::crawler::Crawler;
 use crate::index::{SearchResults, SearchService, html_escape};
 
 const PER_PAGE: usize = 10;
@@ -36,12 +39,36 @@ impl SearchParams {
     }
 }
 
-pub async fn serve(addr: &str, svc: Arc<SearchService>) -> Result<()> {
+#[derive(Clone)]
+pub struct AppState {
+    pub search: Arc<SearchService>,
+    /// Presente quando a API roda dentro do `crawl` (controles do admin)
+    pub crawler: Option<Arc<Crawler>>,
+    pub admin: Arc<AdminAuth>,
+}
+
+impl FromRef<AppState> for Arc<SearchService> {
+    fn from_ref(s: &AppState) -> Self {
+        s.search.clone()
+    }
+}
+
+pub async fn serve(
+    addr: &str,
+    search: Arc<SearchService>,
+    crawler: Option<Arc<Crawler>>,
+) -> Result<()> {
+    let state = AppState {
+        search,
+        crawler,
+        admin: Arc::new(AdminAuth::from_env()),
+    };
     let app = Router::new()
         .route("/", get(page))
         .route("/api/search", get(api_search))
         .route("/healthz", get(healthz))
-        .with_state(svc);
+        .merge(crate::admin::routes())
+        .with_state(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(addr, "API de busca no ar");
     axum::serve(listener, app).await?;

@@ -139,6 +139,14 @@ impl Indexer {
             .delete_term(Term::from_field_text(self.fields.url, url));
     }
 
+    /// Remove todas as páginas de um host.
+    pub fn delete_host(&self, host: &str) {
+        self.writer
+            .lock()
+            .unwrap()
+            .delete_term(Term::from_field_text(self.fields.host, host));
+    }
+
     pub fn commit(&self) -> Result<()> {
         self.writer.lock().unwrap().commit()?;
         Ok(())
