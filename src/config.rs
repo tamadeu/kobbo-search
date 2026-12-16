@@ -1,0 +1,156 @@
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kobbo-search",
+    version,
+    about = "Kobbo Search — crawler e indexador"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Roda o crawler (fetch → WARC → índice)
+    Crawl(CrawlConfig),
+    /// Adiciona URLs semente na fronteira
+    Seed {
+        #[command(flatten)]
+        storage: StorageConfig,
+        /// URLs iniciais
+        #[arg(required = true)]
+        urls: Vec<String>,
+    },
+    /// Busca no índice local (para validar o ranking)
+    Search {
+        #[command(flatten)]
+        storage: StorageConfig,
+        /// Termos da busca
+        query: String,
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Mostra contadores do estado do crawler
+    Stats {
+        #[command(flatten)]
+        storage: StorageConfig,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct StorageConfig {
+    /// Diretório persistente (monte um volume aqui no Dokploy)
+    #[arg(long, env = "DATA_DIR", default_value = "/data")]
+    pub data_dir: PathBuf,
+}
+
+impl StorageConfig {
+    pub fn rocksdb_path(&self) -> PathBuf {
+        self.data_dir.join("rocksdb")
+    }
+    pub fn index_path(&self) -> PathBuf {
+        self.data_dir.join("index")
+    }
+    pub fn warc_path(&self) -> PathBuf {
+        self.data_dir.join("warc")
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CrawlConfig {
+    #[command(flatten)]
+    pub storage: StorageConfig,
+
+    /// URLs semente separadas por vírgula (usadas só se a fronteira estiver vazia)
+    #[arg(long, env = "SEEDS", value_delimiter = ',')]
+    pub seeds: Vec<String>,
+
+    #[arg(
+        long,
+        env = "USER_AGENT",
+        default_value = "KobboBot/0.1 (+https://kobbo.com.br/bot)"
+    )]
+    pub user_agent: String,
+
+    /// Token usado para casar regras do robots.txt
+    #[arg(long, env = "ROBOTS_AGENT", default_value = "KobboBot")]
+    pub robots_agent: String,
+
+    /// Requisições simultâneas no total
+    #[arg(long, env = "MAX_CONCURRENCY", default_value_t = 64)]
+    pub max_concurrency: usize,
+
+    /// Intervalo mínimo entre requisições ao mesmo host (ms)
+    #[arg(long, env = "PER_HOST_DELAY_MS", default_value_t = 2000)]
+    pub per_host_delay_ms: u64,
+
+    /// Profundidade máxima a partir das sementes
+    #[arg(long, env = "MAX_DEPTH", default_value_t = 6)]
+    pub max_depth: u8,
+
+    /// Sufixos de host permitidos, ex: ".br,.com.br". Vazio = qualquer host
+    #[arg(long, env = "ALLOWED_HOST_SUFFIXES", value_delimiter = ',')]
+    pub allowed_host_suffixes: Vec<String>,
+
+    /// Tamanho máximo do corpo baixado (bytes)
+    #[arg(long, env = "MAX_BODY_BYTES", default_value_t = 5 * 1024 * 1024)]
+    pub max_body_bytes: usize,
+
+    /// Timeout por requisição (s)
+    #[arg(long, env = "REQUEST_TIMEOUT_SECS", default_value_t = 20)]
+    pub request_timeout_secs: u64,
+
+    /// Tamanho em que o arquivo WARC é rotacionado e enviado ao S3 (bytes)
+    #[arg(long, env = "WARC_ROTATE_BYTES", default_value_t = 256 * 1024 * 1024)]
+    pub warc_rotate_bytes: u64,
+
+    /// Commit do índice Tantivy a cada N segundos
+    #[arg(long, env = "INDEX_COMMIT_SECS", default_value_t = 30)]
+    pub index_commit_secs: u64,
+
+    /// Para depois de N páginas (0 = sem limite)
+    #[arg(long, env = "MAX_PAGES", default_value_t = 0)]
+    pub max_pages: u64,
+
+    #[command(flatten)]
+    pub s3: S3Config,
+
+    #[command(flatten)]
+    pub clickhouse: ClickHouseConfig,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct S3Config {
+    /// Endpoint S3 (RustFS). Vazio = WARCs ficam só no disco local
+    #[arg(long, env = "S3_ENDPOINT")]
+    pub s3_endpoint: Option<String>,
+    #[arg(long, env = "S3_BUCKET", default_value = "kobbo-search-warc")]
+    pub s3_bucket: String,
+    #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
+    pub s3_region: String,
+    #[arg(long, env = "S3_ACCESS_KEY", hide_env_values = true)]
+    pub s3_access_key: Option<String>,
+    #[arg(long, env = "S3_SECRET_KEY", hide_env_values = true)]
+    pub s3_secret_key: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ClickHouseConfig {
+    /// URL HTTP do ClickHouse, ex: http://clickhouse:8123. Vazio = sem logs
+    #[arg(long, env = "CLICKHOUSE_URL")]
+    pub clickhouse_url: Option<String>,
+    #[arg(long, env = "CLICKHOUSE_USER", default_value = "default")]
+    pub clickhouse_user: String,
+    #[arg(
+        long,
+        env = "CLICKHOUSE_PASSWORD",
+        hide_env_values = true,
+        default_value = ""
+    )]
+    pub clickhouse_password: String,
+    #[arg(long, env = "CLICKHOUSE_DATABASE", default_value = "kobbo_search")]
+    pub clickhouse_database: String,
+}
