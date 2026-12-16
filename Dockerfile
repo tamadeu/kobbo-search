@@ -13,9 +13,10 @@ RUN touch src/main.rs && cargo build --release
 
 # ---- runtime ----
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini gosu \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m kobbo && mkdir -p /data && chown kobbo /data
+    && useradd -r -u 10001 -m kobbo && mkdir -p /data && chown kobbo /data \
+    && gosu nobody true
 COPY --from=build /app/target/release/kobbo-search /usr/local/bin/kobbo-search
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV DATA_DIR=/data RUST_LOG=info

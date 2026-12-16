@@ -28,7 +28,18 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    info!(versao = env!("CARGO_PKG_VERSION"), "kobbo-search");
+    if let Err(e) = run(cli).await {
+        // garante que o motivo apareça no log do container
+        tracing::error!("falha fatal: {e:#}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.command {
         Command::Crawl(cfg) => {
             let crawler = crawler::Crawler::new(cfg)?;
             let stopper = crawler.clone();
