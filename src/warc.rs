@@ -250,12 +250,19 @@ impl Uploader {
         let Some(endpoint) = c.s3_endpoint.as_deref().filter(|e| !e.is_empty()) else {
             return Ok(None);
         };
+        let (Some(key), Some(secret)) = (
+            c.s3_access_key.clone().filter(|k| !k.is_empty()),
+            c.s3_secret_key.clone().filter(|k| !k.is_empty()),
+        ) else {
+            warn!("S3_ENDPOINT definido mas S3_ACCESS_KEY/S3_SECRET_KEY vazios: upload desativado");
+            return Ok(None);
+        };
         let s3 = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(&c.s3_bucket)
             .with_region(&c.s3_region)
-            .with_access_key_id(c.s3_access_key.clone().context("S3_ACCESS_KEY ausente")?)
-            .with_secret_access_key(c.s3_secret_key.clone().context("S3_SECRET_KEY ausente")?)
+            .with_access_key_id(key)
+            .with_secret_access_key(secret)
             .with_virtual_hosted_style_request(false)
             .with_allow_http(endpoint.starts_with("http://"))
             .build()

@@ -17,10 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m kobbo && mkdir -p /data && chown kobbo /data
 COPY --from=build /app/target/release/kobbo-search /usr/local/bin/kobbo-search
-USER kobbo
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV DATA_DIR=/data RUST_LOG=info
 VOLUME ["/data"]
 EXPOSE 8080
+# entrypoint corrige o dono do volume e baixa para o usuário kobbo (uid 10001)
 # tini repassa o SIGTERM do Docker: o crawler fecha o WARC, faz commit do índice e sai limpo
-ENTRYPOINT ["/usr/bin/tini", "--", "kobbo-search"]
+ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
 CMD ["crawl"]
