@@ -1,0 +1,230 @@
+//! Embeddings locais com o multilingual-e5-small (BERT, 384 dimensões) via Candle.
+//!
+//! - O modelo é baixado do Hugging Face na primeira execução para `$DATA_DIR/models/<nome>`
+//!   (~470 MB). Dá para pré-colocar os arquivos lá e não baixar nada.
+//! - e5 exige prefixos: "query: " para buscas e "passage: " para documentos.
+//! - Saída: média dos tokens (respeitando a máscara) normalizada (cosseno = produto interno).
+
+use anyhow::{Context, Result, bail};
+use candle_core::{DType, Device, Tensor};
+use candle_nn::VarBuilder;
+use candle_transformers::models::bert::{BertModel, Config};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokenizers::{PaddingStrategy, Tokenizer, TruncationParams};
+use tracing::info;
+
+/// Modelo + índice vetorial prontos para a busca.
+pub struct Semantic {
+    pub embedder: Embedder,
+    pub vectors: crate::vectors::VectorIndex,
+    /// Similaridade mínima para um vizinho entrar nos resultados
+    pub min_sim: f32,
+}
+
+pub const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
+
+pub struct Embedder {
+    model: BertModel,
+    tokenizer: Tokenizer,
+    device: Device,
+    pub dims: usize,
+}
+
+impl Embedder {
+    pub fn load(dir: &Path, max_tokens: usize) -> Result<Self> {
+        let device = Device::Cpu;
+        let config: Config =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
+                .context("lendo config.json do modelo")?;
+        let dims = config.hidden_size;
+
+        let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length: max_tokens,
+                ..Default::default()
+            }))
+            .map_err(|e| anyhow::anyhow!("truncation: {e}"))?;
+        // mantém o token/ID de padding do próprio tokenizer (no XLM-R é <pad> = 1)
+        let mut pad = tokenizer.get_padding().cloned().unwrap_or_default();
+        pad.strategy = PaddingStrategy::BatchLongest;
+        tokenizer.with_padding(Some(pad));
+
+        // SAFETY: o arquivo é nosso e não muda enquanto o processo roda.
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                &[dir.join("model.safetensors")],
+                DType::F32,
+                &device,
+            )?
+        };
+        let model = BertModel::load(vb, &config).context("carregando pesos do modelo")?;
+        Ok(Self {
+            model,
+            tokenizer,
+            device,
+            dims,
+        })
+    }
+
+    /// Embeddings normalizados. Os textos já devem vir com o prefixo do e5.
+    pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
+        let enc = self
+            .tokenizer
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| anyhow::anyhow!("tokenizando: {e}"))?;
+        let ids: Vec<Tensor> = enc
+            .iter()
+            .map(|e| Tensor::new(e.get_ids(), &self.device))
+            .collect::<candle_core::Result<_>>()?;
+        let masks: Vec<Tensor> = enc
+            .iter()
+            .map(|e| Tensor::new(e.get_attention_mask(), &self.device))
+            .collect::<candle_core::Result<_>>()?;
+        let input_ids = Tensor::stack(&ids, 0)?;
+        let mask = Tensor::stack(&masks, 0)?;
+        let token_type_ids = input_ids.zeros_like()?;
+
+        let hidden = self
+            .model
+            .forward(&input_ids, &token_type_ids, Some(&mask))?; // [b, n, h]
+        let mask_f = mask.to_dtype(DType::F32)?.unsqueeze(2)?; // [b, n, 1]
+        let summed = hidden.broadcast_mul(&mask_f)?.sum(1)?; // [b, h]
+        let counts = mask_f.sum(1)?.clamp(1e-9, f64::MAX)?; // [b, 1]
+        let mean = summed.broadcast_div(&counts)?;
+        let norm = mean.sqr()?.sum_keepdim(1)?.sqrt()?.clamp(1e-12, f64::MAX)?;
+        let out = mean.broadcast_div(&norm)?;
+        Ok(out.to_vec2::<f32>()?)
+    }
+
+    pub fn embed_query(&self, q: &str) -> Result<Vec<f32>> {
+        Ok(self.embed(&[format!("query: {}", q.trim())])?.remove(0))
+    }
+}
+
+/// Texto do documento para o embedding (o modelo corta em `max_tokens`).
+pub fn passage_text(title: &str, description: &str, body: &str) -> String {
+    let mut s = String::from("passage: ");
+    for part in [title, description] {
+        if !part.is_empty() {
+            s.push_str(part.trim());
+            s.push_str(". ");
+        }
+    }
+    s.extend(body.chars().take(1500));
+    s
+}
+
+/// Garante os arquivos do modelo em `dir`, baixando de `base_url` o que faltar.
+pub async fn ensure_model(dir: &Path, base_url: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(1800))
+        .build()?;
+    for f in MODEL_FILES {
+        let dest = dir.join(f);
+        if dest.exists() {
+            continue;
+        }
+        let url = format!("{}/{f}", base_url.trim_end_matches('/'));
+        info!(%url, "baixando arquivo do modelo de embeddings");
+        let mut resp = http.get(&url).send().await?;
+        if !resp.status().is_success() {
+            bail!("baixando {url}: HTTP {}", resp.status());
+        }
+        let tmp = dir.join(format!("{f}.part"));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut total = 0u64;
+        while let Some(chunk) = resp.chunk().await? {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+            total += chunk.len() as u64;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
+        drop(file);
+        tokio::fs::rename(&tmp, &dest).await?;
+        info!(arquivo = f, mb = total / 1_048_576, "baixado");
+    }
+    Ok(dir.to_path_buf())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Gera um BERT minúsculo com pesos aleatórios + tokenizer simples, só para testar a
+    /// integração (o modelo real não pode ser baixado no ambiente de teste).
+    pub fn tiny_model(dir: &Path) {
+        let script = format!(
+            r#"
+import json, numpy as np
+from safetensors.numpy import save_file
+from tokenizers import Tokenizer, models, pre_tokenizers, normalizers
+words = "[PAD] [UNK] [CLS] [SEP] vinho tinto branco rust linguagem programação queijo carro motor futebol bola gol".split()
+vocab = {{w: i for i, w in enumerate(words)}}
+tok = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+tok.normalizer = normalizers.Lowercase()
+tok.pre_tokenizer = pre_tokenizers.Whitespace()
+tok.save("{d}/tokenizer.json")
+H, L, I, V = 32, 2, 64, len(words)
+cfg = dict(vocab_size=V, hidden_size=H, num_hidden_layers=L, num_attention_heads=2, intermediate_size=I,
+           hidden_act="gelu", hidden_dropout_prob=0.0, max_position_embeddings=64, type_vocab_size=2,
+           initializer_range=0.02, layer_norm_eps=1e-12, pad_token_id=0, model_type="bert")
+json.dump(cfg, open("{d}/config.json", "w"))
+rng = np.random.default_rng(0); t = {{}}
+r = lambda *s: (rng.standard_normal(s) * 0.2).astype(np.float32)
+t["embeddings.word_embeddings.weight"] = r(V, H)
+t["embeddings.position_embeddings.weight"] = r(64, H)
+t["embeddings.token_type_embeddings.weight"] = r(2, H)
+t["embeddings.LayerNorm.weight"] = np.ones(H, np.float32); t["embeddings.LayerNorm.bias"] = np.zeros(H, np.float32)
+for l in range(L):
+    p = f"encoder.layer.{{l}}."
+    for n in ["attention.self.query", "attention.self.key", "attention.self.value", "attention.output.dense"]:
+        t[p+n+".weight"] = r(H, H); t[p+n+".bias"] = np.zeros(H, np.float32)
+    t[p+"intermediate.dense.weight"] = r(I, H); t[p+"intermediate.dense.bias"] = np.zeros(I, np.float32)
+    t[p+"output.dense.weight"] = r(H, I); t[p+"output.dense.bias"] = np.zeros(H, np.float32)
+    for n in ["attention.output.LayerNorm", "output.LayerNorm"]:
+        t[p+n+".weight"] = np.ones(H, np.float32); t[p+n+".bias"] = np.zeros(H, np.float32)
+save_file(t, "{d}/model.safetensors")
+"#,
+            d = dir.display()
+        );
+        let st = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(
+            st.success(),
+            "gerar modelo de teste (pip install safetensors numpy \"tokenizers<0.22\")"
+        );
+    }
+
+    #[test]
+    fn embeds_are_normalized_and_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        tiny_model(dir.path());
+        let e = Embedder::load(dir.path(), 32).unwrap();
+        let v = e
+            .embed(&[
+                "vinho tinto".into(),
+                "rust linguagem de programação queijo".into(),
+            ])
+            .unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].len(), e.dims);
+        for x in &v {
+            let n: f32 = x.iter().map(|a| a * a).sum::<f32>().sqrt();
+            assert!((n - 1.0).abs() < 1e-4, "norma {n}");
+        }
+        // padding não pode mudar o resultado de um texto curto
+        let alone = e.embed(&["vinho tinto".into()]).unwrap();
+        let diff: f32 = alone[0].iter().zip(&v[0]).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff < 1e-3, "padding alterou o embedding: {diff}");
+    }
+}

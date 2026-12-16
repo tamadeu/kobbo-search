@@ -10,6 +10,7 @@
 //! - `simhash`  : banda(1B) + valor da banda(2B BE) + url_key(16B) -> simhash(8B)
 //! - `blocked`  : host -> ()                         — hosts bloqueados pelo admin
 //! - `meta`     : chave -> valor                     — estado do crawler (ex: pausado)
+//! - `embed_queue`: url_key(16B) -> url \0 texto      — páginas aguardando embedding
 
 use anyhow::{Context, Result};
 use rocksdb::{ColumnFamilyDescriptor, DB, IteratorMode, Options, WriteBatch};
@@ -29,7 +30,8 @@ const CF_ROBOTS: &str = "robots";
 const CF_SIMHASH: &str = "simhash";
 const CF_BLOCKED: &str = "blocked";
 const CF_META: &str = "meta";
-const ALL_CFS: [&str; 7] = [
+const CF_EMBED: &str = "embed_queue";
+const ALL_CFS: [&str; 8] = [
     CF_SEEN,
     CF_FRONTIER,
     CF_PAGES,
@@ -37,6 +39,7 @@ const ALL_CFS: [&str; 7] = [
     CF_SIMHASH,
     CF_BLOCKED,
     CF_META,
+    CF_EMBED,
 ];
 /// Limite de candidatas lidas por banda (bandas muito populares são cortadas).
 const SIMHASH_SCAN_LIMIT: usize = 256;
@@ -326,6 +329,56 @@ impl Store {
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<()> {
         self.db.put_cf(self.cf(CF_META), key.as_bytes(), value)?;
         Ok(())
+    }
+
+    /// Coloca (ou atualiza) a página na fila de embeddings.
+    pub fn enqueue_embed(&self, url: &str, text: &str) -> Result<()> {
+        let mut v = Vec::with_capacity(url.len() + 1 + text.len());
+        v.extend_from_slice(url.as_bytes());
+        v.push(0);
+        v.extend_from_slice(text.as_bytes());
+        let key = xxhash_rust::xxh3::xxh3_128(url.as_bytes()).to_be_bytes();
+        self.db.put_cf(self.cf(CF_EMBED), key, v)?;
+        Ok(())
+    }
+
+    /// Lê até `n` itens da fila (sem remover): (chave, url, texto).
+    pub fn peek_embed(&self, n: usize) -> Result<Vec<(Vec<u8>, String, String)>> {
+        let mut out = Vec::new();
+        for entry in self
+            .db
+            .iterator_cf(self.cf(CF_EMBED), IteratorMode::Start)
+            .take(n)
+        {
+            let (k, v) = entry?;
+            let Some(i) = v.iter().position(|b| *b == 0) else {
+                continue;
+            };
+            out.push((
+                k.to_vec(),
+                String::from_utf8_lossy(&v[..i]).into_owned(),
+                String::from_utf8_lossy(&v[i + 1..]).into_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn remove_embed(&self, keys: &[Vec<u8>]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        for k in keys {
+            batch.delete_cf(self.cf(CF_EMBED), k);
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// Tamanho aproximado da fila de embeddings.
+    pub fn embed_queue_len(&self) -> u64 {
+        self.db
+            .property_int_value_cf(self.cf(CF_EMBED), "rocksdb.estimate-num-keys")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
     }
 
     pub fn get_robots(&self, host: &str) -> Result<Option<RobotsRecord>> {

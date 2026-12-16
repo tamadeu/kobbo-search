@@ -1,16 +1,22 @@
 mod admin;
+mod answer;
 mod clickhouse;
 mod config;
 mod crawler;
+mod embed;
 mod index;
 mod parse;
+mod query;
 mod rank;
 mod robots;
 mod server;
+mod signals;
 mod simhash;
 mod sitemap;
 mod store;
 mod urlnorm;
+mod vectors;
+mod vocab;
 mod warc;
 
 use anyhow::Result;
@@ -78,11 +84,12 @@ async fn run(cli: Cli) -> Result<()> {
             query,
             limit,
         } => {
-            let svc = index::SearchService::open(
-                &storage.index_path(),
-                rank::HostRanks::load(storage.hostrank_path()),
-            )?;
+            // CLI: só BM25 + correção (a semântica roda dentro do `crawl`)
+            let svc = open_search(&storage)?;
             let r = svc.search(&query, 0, limit)?;
+            if let Some(d) = &r.did_you_mean {
+                println!("Você quis dizer: {d}?");
+            }
             println!(
                 "{} de {} resultados em {} ms\n",
                 r.hits.len(),
@@ -95,7 +102,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "{:>2}. {title}  [score {:.2} | bm25 {:.2} | hostrank {:.2}]",
                     i + 1,
                     h.score,
-                    h.bm25,
+                    h.bm25.unwrap_or(0.0),
                     h.host_rank
                 );
                 println!("    {}", h.url);
@@ -106,12 +113,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!();
             }
         }
-        Command::Serve { storage, addr } => {
-            let svc = index::SearchService::open(
-                &storage.index_path(),
-                rank::HostRanks::load(storage.hostrank_path()),
-            )?;
-            server::serve(&addr, std::sync::Arc::new(svc), None).await?;
+        Command::Serve { storage, addr, llm } => {
+            let svc = std::sync::Arc::new(open_search(&storage)?);
+            let answer = answer::AnswerService::new(llm);
+            server::serve(&addr, svc, None, clickhouse::ClickHouse::disabled(), answer).await?;
         }
         Command::Rank {
             storage,
@@ -138,6 +143,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn open_search(storage: &config::StorageConfig) -> Result<index::SearchService> {
+    index::SearchService::open(
+        &storage.index_path(),
+        rank::HostRanks::load(storage.hostrank_path()),
+        std::sync::Arc::new(vocab::Vocab::load(storage.vocab_path())),
+        std::sync::Arc::new(signals::Signals::default()),
+        std::sync::Arc::new(std::sync::OnceLock::new()),
+    )
 }
 
 async fn shutdown_signal() {

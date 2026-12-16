@@ -51,14 +51,39 @@ pub struct LinkRow {
     pub dst_url: String,
 }
 
+#[derive(Serialize)]
+pub struct SearchLogRow {
+    pub ts: String,
+    pub query: String,
+    pub norm: String,
+    pub results: u64,
+    pub took_ms: u32,
+    pub page: u16,
+    pub semantic: u8,
+    pub corrected: String,
+}
+
+#[derive(Serialize)]
+pub struct ClickLogRow {
+    pub ts: String,
+    pub query: String,
+    pub norm: String,
+    pub url: String,
+    pub host: String,
+    pub position: u16,
+}
+
 pub enum Row {
     Crawl(CrawlLogRow),
     Link(LinkRow),
+    Search(SearchLogRow),
+    Click(ClickLogRow),
 }
 
 #[derive(Clone)]
 pub struct ClickHouse {
     tx: Option<mpsc::Sender<Row>>,
+    reader: Option<(reqwest::Client, ClickHouseConfig, String)>,
 }
 
 const BATCH_ROWS: usize = 5_000;
@@ -67,11 +92,59 @@ const FLUSH_EVERY: Duration = Duration::from_secs(5);
 impl ClickHouse {
     pub fn start(cfg: &ClickHouseConfig, http: reqwest::Client) -> Self {
         let Some(url) = cfg.clickhouse_url.clone().filter(|u| !u.is_empty()) else {
-            return Self { tx: None };
+            return Self {
+                tx: None,
+                reader: None,
+            };
         };
         let (tx, rx) = mpsc::channel(50_000);
-        tokio::spawn(run(url, cfg.clone(), http, rx));
-        Self { tx: Some(tx) }
+        tokio::spawn(run(url.clone(), cfg.clone(), http.clone(), rx));
+        Self {
+            tx: Some(tx),
+            reader: Some((http, cfg.clone(), url)),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            tx: None,
+            reader: None,
+        }
+    }
+
+    pub fn database(&self) -> String {
+        self.reader
+            .as_ref()
+            .map(|r| r.1.clickhouse_database.clone())
+            .unwrap_or_default()
+    }
+
+    /// Executa um SELECT e devolve as linhas (formato TabSeparated).
+    pub async fn query_tsv(&self, sql: &str) -> anyhow::Result<Vec<Vec<String>>> {
+        let Some((http, cfg, url)) = &self.reader else {
+            anyhow::bail!("ClickHouse não configurado")
+        };
+        let resp = http
+            .post(url)
+            .header("X-ClickHouse-User", &cfg.clickhouse_user)
+            .header("X-ClickHouse-Key", &cfg.clickhouse_password)
+            .body(format!("{sql} FORMAT TabSeparated"))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("ClickHouse: {}", error_chain(&e)))?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "ClickHouse {status}: {}",
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        Ok(text
+            .lines()
+            .map(|l| l.split('\t').map(unescape_tsv).collect())
+            .collect())
     }
 
     pub fn send(&self, row: Row) {
@@ -94,21 +167,29 @@ async fn run(
 ) {
     let mut crawl = Vec::new();
     let mut links = Vec::new();
+    let mut searches = Vec::new();
+    let mut clicks = Vec::new();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     loop {
         tokio::select! {
             row = rx.recv() => match row {
                 Some(Row::Crawl(r)) => crawl.push(r),
                 Some(Row::Link(r)) => links.push(r),
+                Some(Row::Search(r)) => searches.push(r),
+                Some(Row::Click(r)) => clicks.push(r),
                 None => {
                     flush(&http, &url, &cfg, "crawl_log", &mut crawl).await;
                     flush(&http, &url, &cfg, "links", &mut links).await;
+                    flush(&http, &url, &cfg, "search_log", &mut searches).await;
+                    flush(&http, &url, &cfg, "click_log", &mut clicks).await;
                     return;
                 }
             },
             _ = tick.tick() => {
                 flush(&http, &url, &cfg, "crawl_log", &mut crawl).await;
                 flush(&http, &url, &cfg, "links", &mut links).await;
+                flush(&http, &url, &cfg, "search_log", &mut searches).await;
+                flush(&http, &url, &cfg, "click_log", &mut clicks).await;
             }
         }
         if crawl.len() >= BATCH_ROWS {
@@ -175,6 +256,29 @@ async fn flush<T: Serialize>(
         }
     }
     rows.clear();
+}
+
+fn unescape_tsv(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Timestamp no formato aceito por DateTime64(3).

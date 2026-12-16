@@ -3,6 +3,9 @@
 //! GET /                 página de busca (HTML renderizado no servidor, sem JS)
 //! GET /api/search?q=    JSON: { query, total, offset, took_ms, hits[] }
 //! GET /healthz          { ok, docs }
+//! GET /api/suggest?q=   sugestões (buscas populares + completar palavra)
+//! POST /api/click       registro de clique (sendBeacon)
+//! GET /api/answer?q=    resposta com IA em Server-Sent Events (ver answer.rs)
 //! /admin/*              área admin (ver admin.rs)
 
 use anyhow::Result;
@@ -16,8 +19,13 @@ use std::sync::Arc;
 use tracing::{error, info};
 
 use crate::admin::AdminAuth;
+use crate::answer::{AnswerService, looks_like_question};
+use crate::clickhouse::{ClickHouse, ClickLogRow, Row, SearchLogRow, ts_now};
 use crate::crawler::Crawler;
 use crate::index::{SearchResults, SearchService, html_escape};
+use crate::signals::norm_query;
+use axum::response::sse::{KeepAlive, Sse};
+use axum::routing::post;
 
 const PER_PAGE: usize = 10;
 const MAX_LIMIT: usize = 50;
@@ -45,6 +53,8 @@ pub struct AppState {
     /// Presente quando a API roda dentro do `crawl` (controles do admin)
     pub crawler: Option<Arc<Crawler>>,
     pub admin: Arc<AdminAuth>,
+    pub ch: ClickHouse,
+    pub answer: Option<Arc<AnswerService>>,
 }
 
 impl FromRef<AppState> for Arc<SearchService> {
@@ -57,15 +67,22 @@ pub async fn serve(
     addr: &str,
     search: Arc<SearchService>,
     crawler: Option<Arc<Crawler>>,
+    ch: ClickHouse,
+    answer: Option<Arc<AnswerService>>,
 ) -> Result<()> {
     let state = AppState {
         search,
         crawler,
         admin: Arc::new(AdminAuth::from_env()),
+        ch,
+        answer,
     };
     let app = Router::new()
         .route("/", get(page))
         .route("/api/search", get(api_search))
+        .route("/api/suggest", get(api_suggest))
+        .route("/api/click", post(api_click))
+        .route("/api/answer", get(api_answer))
         .route("/healthz", get(healthz))
         .merge(crate::admin::routes())
         .with_state(state);
@@ -91,33 +108,148 @@ async fn run_search(
         })
 }
 
-async fn api_search(
-    State(svc): State<Arc<SearchService>>,
-    Query(p): Query<SearchParams>,
-) -> Response {
+fn log_search(st: &AppState, r: &SearchResults, page: usize) {
+    if r.query.is_empty() || r.query.len() > 300 {
+        return;
+    }
+    if page == 1 {
+        st.search.signals.record_local(&r.query, r.total);
+    }
+    st.ch.send(Row::Search(SearchLogRow {
+        ts: ts_now(),
+        query: r.query.clone(),
+        norm: norm_query(&r.query),
+        results: r.total as u64,
+        took_ms: r.took_ms as u32,
+        page: page as u16,
+        semantic: r.semantic as u8,
+        corrected: r
+            .corrected_from
+            .as_ref()
+            .map(|_| r.query.clone())
+            .or_else(|| r.did_you_mean.clone())
+            .unwrap_or_default(),
+    }));
+}
+
+async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Response {
     let limit = p.limit.unwrap_or(PER_PAGE).clamp(1, MAX_LIMIT);
     let offset = (p.page() - 1) * limit;
-    match run_search(svc, p.q, offset, limit).await {
-        Ok(r) => ([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response(),
+    match run_search(st.search.clone(), p.q.clone(), offset, limit).await {
+        Ok(r) => {
+            log_search(&st, &r, p.page());
+            ([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response()
+        }
         Err(resp) => resp,
     }
 }
 
-async fn healthz(State(svc): State<Arc<SearchService>>) -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "docs": svc.num_docs() }))
+#[derive(Deserialize)]
+struct SuggestParams {
+    #[serde(default)]
+    q: String,
 }
 
-async fn page(State(svc): State<Arc<SearchService>>, Query(p): Query<SearchParams>) -> Response {
+/// Buscas populares que começam com o texto + a última palavra completada pelo vocabulário.
+async fn api_suggest(State(st): State<AppState>, Query(p): Query<SuggestParams>) -> Response {
+    let q = p.q.trim_start();
+    let mut out: Vec<String> = vec![];
+    if q.chars().count() >= 2 && q.len() <= 200 {
+        out = st.search.signals.suggest(q, 6);
+        if !q.ends_with(' ') {
+            let (head, last) = match q.rfind(' ') {
+                Some(i) => (&q[..=i], &q[i + 1..]),
+                None => ("", q),
+            };
+            for w in st.search.vocab.complete(last, 8) {
+                let s = format!("{head}{w}");
+                if out.len() >= 8 {
+                    break;
+                }
+                if !out.iter().any(|o| norm_query(o) == norm_query(&s)) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    ([(header::CACHE_CONTROL, "public, max-age=60")], Json(out)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ClickBody {
+    #[serde(default)]
+    q: String,
+    url: String,
+    #[serde(default)]
+    pos: u16,
+}
+
+async fn api_click(State(st): State<AppState>, Json(b): Json<ClickBody>) -> StatusCode {
+    let ok = b.url.len() <= 2048
+        && b.q.len() <= 300
+        && (b.url.starts_with("http://") || b.url.starts_with("https://"));
+    if ok {
+        let host = url::Url::parse(&b.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        st.ch.send(Row::Click(ClickLogRow {
+            ts: ts_now(),
+            norm: norm_query(&b.q),
+            query: b.q,
+            url: b.url,
+            host,
+            position: b.pos,
+        }));
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn api_answer(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(p): Query<SuggestParams>,
+) -> Response {
+    let Some(ans) = st.answer.clone() else {
+        return (StatusCode::NOT_FOUND, "resposta com IA desligada").into_response();
+    };
+    let ip = crate::answer::client_ip(&headers);
+    let q: String = p.q.trim().chars().take(300).collect();
+    Sse::new(ans.stream(st.search.clone(), q, ip))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn healthz(State(st): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "docs": st.search.num_docs(),
+        "semantic": st.search.semantic_ready(),
+        "answer": st.answer.is_some(),
+    }))
+}
+
+async fn page(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Response {
     let q = p.q.trim().to_owned();
     if q.is_empty() {
-        return Html(layout("", &home(svc.num_docs()))).into_response();
+        return Html(layout("", &home(st.search.num_docs()))).into_response();
     }
     let page_n = p.page();
-    let results = match run_search(svc, q.clone(), (page_n - 1) * PER_PAGE, PER_PAGE).await {
+    let results = match run_search(
+        st.search.clone(),
+        q.clone(),
+        (page_n - 1) * PER_PAGE,
+        PER_PAGE,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    Html(layout(&q, &results_html(&results, page_n))).into_response()
+    log_search(&st, &results, page_n);
+    let answer = (st.answer.is_some() && page_n == 1 && !results.hits.is_empty())
+        .then(|| looks_like_question(&results.query));
+    Html(layout(&q, &results_html(&results, page_n, answer))).into_response()
 }
 
 fn home(docs: u64) -> String {
@@ -125,7 +257,7 @@ fn home(docs: u64) -> String {
         r#"<main class="home">
   <h1 class="logo big">kobbo<span>search</span></h1>
   <form action="/" method="get" class="box">
-    <input name="q" autofocus placeholder="Pesquisar na web" aria-label="Pesquisar">
+    <input name="q" autofocus placeholder="Pesquisar na web" aria-label="Pesquisar" autocomplete="off">
     <button>Buscar</button>
   </form>
   <p class="muted">{} páginas no índice</p>
@@ -134,8 +266,41 @@ fn home(docs: u64) -> String {
     )
 }
 
-fn results_html(r: &SearchResults, page_n: usize) -> String {
+/// `answer`: None = sem IA; Some(true) = gera sozinha; Some(false) = botão.
+fn results_html(r: &SearchResults, page_n: usize, answer: Option<bool>) -> String {
     let mut h = String::new();
+    if let Some(orig) = &r.corrected_from {
+        h.push_str(&format!(
+            r#"<p class="fix">Mostrando resultados para <a href="/?q={}"><b><i>{}</i></b></a>. Nada encontrado para <i>{}</i>.</p>"#,
+            url_encode(&r.query),
+            html_escape(&r.query),
+            html_escape(orig)
+        ));
+    } else if let Some(dym) = &r.did_you_mean {
+        h.push_str(&format!(
+            r#"<p class="fix">Você quis dizer: <a href="/?q={}"><b><i>{}</i></b></a>?</p>"#,
+            url_encode(dym),
+            html_escape(dym)
+        ));
+    }
+    if let Some(auto) = answer {
+        h.push_str(&format!(
+            r#"<section id="answer" class="answer" data-auto="{}">
+  <div class="ans-head">✦ Resposta com IA</div>
+  <div class="ans-body">{}</div>
+  {}
+  <div class="ans-src"></div>
+  <p class="ans-note">Gerada por IA a partir das páginas encontradas. Confira nas fontes.</p>
+</section>"#,
+            u8::from(auto),
+            if auto { "Gerando…" } else { "" },
+            if auto {
+                ""
+            } else {
+                r#"<button class="ans-btn" type="button">Gerar resposta</button>"#
+            }
+        ));
+    }
     h.push_str(&format!(
         r#"<p class="muted stats">Cerca de {} resultados ({:.2} s)</p>"#,
         fmt_int(r.total as u64),
@@ -147,7 +312,7 @@ fn results_html(r: &SearchResults, page_n: usize) -> String {
             html_escape(&r.query)
         ));
     }
-    for hit in &r.hits {
+    for (i, hit) in r.hits.iter().enumerate() {
         let title = if hit.title.is_empty() {
             &hit.url
         } else {
@@ -156,7 +321,7 @@ fn results_html(r: &SearchResults, page_n: usize) -> String {
         h.push_str(&format!(
             r#"<article class="hit">
   <div class="host">{host}</div>
-  <a class="title" href="{url}" rel="noopener">{title}</a>
+  <a class="title" href="{url}" rel="noopener" data-pos="{pos}">{title}</a>
   <div class="url">{url_txt}</div>
   <p class="snippet">{snippet}</p>
 </article>"#,
@@ -165,6 +330,7 @@ fn results_html(r: &SearchResults, page_n: usize) -> String {
             url_txt = html_escape(&truncate(&hit.url, 90)),
             title = html_escape(title),
             snippet = hit.snippet,
+            pos = r.offset + i + 1,
         ));
     }
 
@@ -204,7 +370,7 @@ fn layout(q: &str, body: &str) -> String {
         format!(
             r#"<header class="top">
   <a href="/" class="logo">kobbo<span>search</span></a>
-  <form action="/" method="get" class="box small"><input name="q" value="{}" aria-label="Pesquisar"><button>Buscar</button></form>
+  <form action="/" method="get" class="box small"><input name="q" value="{}" aria-label="Pesquisar" autocomplete="off"><button>Buscar</button></form>
 </header>"#,
             html_escape(q)
         )
@@ -240,14 +406,98 @@ fn layout(q: &str, body: &str) -> String {
 .snippet{{margin:6px 0 0;font-size:15px;color:var(--fg);opacity:.9}}.snippet b{{font-weight:700}}
 .pager{{display:flex;gap:14px;flex-wrap:wrap;margin-top:32px}}.pager a{{color:var(--link);text-decoration:none}}
 .empty{{margin-top:32px}}
+.box{{position:relative;overflow:visible}}.box input{{border-radius:999px 0 0 999px}}.box button{{border-radius:0 999px 999px 0}}
+.sug{{display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);margin:0;padding:6px 0;list-style:none;background:var(--bg);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.18);z-index:10;text-align:left}}
+.sug li{{padding:8px 18px;cursor:pointer}}.sug li.on,.sug li:hover{{background:var(--soft)}}
+.fix{{margin:4px 0 18px;font-size:15px}}.fix a{{color:var(--link)}}
+.answer{{border:1px solid var(--line);background:var(--soft);border-radius:14px;padding:14px 16px;margin:0 0 26px}}
+.ans-head{{font-weight:700;font-size:14px;color:var(--accent);margin-bottom:6px}}
+.ans-body{{font-size:15px;line-height:1.6}}.answer.loading .ans-body::after{{content:"▍";animation:blink 1s steps(1) infinite;color:var(--accent)}}
+@keyframes blink{{50%{{opacity:0}}}}
+.cite{{display:inline-block;min-width:18px;padding:0 5px;margin:0 1px;border-radius:9px;background:var(--accent);color:var(--btn);font-size:11px;font-weight:700;text-align:center;text-decoration:none;vertical-align:2px}}
+.ans-src{{display:flex;flex-direction:column;gap:2px;margin-top:10px;font-size:13px}}.ans-src a{{color:var(--link);text-decoration:none}}
+.ans-btn{{font:inherit;font-weight:600;border:1px solid var(--accent);color:var(--accent);background:transparent;border-radius:999px;padding:6px 14px;cursor:pointer}}
+.ans-note{{margin:10px 0 0;font-size:12px;color:var(--muted)}}
 @media (max-width:640px){{.top{{gap:12px;padding:12px 16px}}.top .box{{flex-basis:100%}}.results{{margin-left:0;padding:4px 16px 40px}}.logo.big{{font-size:44px}}.hit .title{{font-size:18px}}}}
-</style></head><body>
+</style></head><body data-q="{dq}">
 {header}
 <div class="{cls}">{body}</div>
+<script>{script}</script>
 </body></html>"#,
-        cls = if q.is_empty() { "" } else { "results" }
+        cls = if q.is_empty() { "" } else { "results" },
+        dq = html_escape(q),
+        script = PAGE_JS
     )
 }
+
+/// Autocomplete, registro de cliques e resposta com IA (sem dependências).
+const PAGE_JS: &str = r#"
+(function () {
+  const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  document.querySelectorAll('form.box').forEach(f => {
+    const inp = f.querySelector('input[name=q]');
+    const box = document.createElement('ul'); box.className = 'sug'; f.appendChild(box);
+    let t, sel = -1, items = [];
+    const render = () => {
+      box.innerHTML = '';
+      items.forEach((s, i) => {
+        const li = document.createElement('li'); li.textContent = s; if (i === sel) li.className = 'on';
+        li.addEventListener('mousedown', e => { e.preventDefault(); inp.value = s; f.submit(); });
+        box.appendChild(li);
+      });
+      box.style.display = items.length ? 'block' : 'none';
+    };
+    inp.addEventListener('input', () => {
+      clearTimeout(t);
+      const v = inp.value;
+      if (v.trim().length < 2) { items = []; render(); return; }
+      t = setTimeout(async () => {
+        try { const r = await fetch('/api/suggest?q=' + encodeURIComponent(v)); if (inp.value === v) { items = await r.json(); sel = -1; render(); } } catch (e) {}
+      }, 120);
+    });
+    inp.addEventListener('keydown', e => {
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') { sel = (sel + 1) % items.length; render(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { sel = (sel - 1 + items.length) % items.length; render(); e.preventDefault(); }
+      else if (e.key === 'Enter' && sel >= 0) { inp.value = items[sel]; }
+      else if (e.key === 'Escape') { items = []; render(); }
+    });
+    inp.addEventListener('blur', () => setTimeout(() => { items = []; render(); }, 150));
+  });
+
+  const q = document.body.dataset.q || '';
+  document.querySelectorAll('.hit a.title').forEach(a => a.addEventListener('mousedown', () => {
+    const d = JSON.stringify({ q: q, url: a.href, pos: +a.dataset.pos || 0 });
+    try { navigator.sendBeacon('/api/click', new Blob([d], { type: 'application/json' })); } catch (e) {}
+  }));
+
+  const ans = document.getElementById('answer');
+  if (!ans) return;
+  const body = ans.querySelector('.ans-body'), src = ans.querySelector('.ans-src');
+  const start = () => {
+    const btn = ans.querySelector('.ans-btn'); if (btn) btn.remove();
+    ans.classList.add('loading'); body.textContent = '';
+    let text = '', sources = [];
+    const draw = () => {
+      body.innerHTML = esc(text)
+        .replace(/\[(\d+)\]/g, (m, n) => { const s = sources[n - 1]; return s ? '<a class="cite" rel="noopener" href="' + esc(s.url) + '">' + n + '</a>' : m; })
+        .replace(/\n/g, '<br>');
+    };
+    const es = new EventSource('/api/answer?q=' + encodeURIComponent(q));
+    es.addEventListener('sources', e => {
+      sources = JSON.parse(e.data); src.innerHTML = '';
+      sources.forEach(s => { const a = document.createElement('a'); a.href = s.url; a.rel = 'noopener'; a.textContent = s.n + '. ' + (s.title || s.url); src.appendChild(a); });
+    });
+    es.addEventListener('delta', e => { text += e.data; draw(); });
+    es.addEventListener('done', () => { es.close(); ans.classList.remove('loading'); });
+    es.addEventListener('error', e => {
+      es.close(); ans.classList.remove('loading');
+      if (e.data) body.textContent = e.data; else if (!text) body.textContent = 'Não foi possível gerar a resposta.';
+    });
+  };
+  if (ans.dataset.auto === '1') start(); else ans.querySelector('.ans-btn').addEventListener('click', start);
+})();
+"#;
 
 fn fmt_int(n: u64) -> String {
     let s = n.to_string();
@@ -287,12 +537,13 @@ mod tests {
     fn escapes_query_in_page() {
         let r = SearchResults {
             query: "<script>".into(),
-            total: 0,
-            offset: 0,
-            took_ms: 1,
-            hits: vec![],
+            did_you_mean: Some("<img onerror=x>".into()),
+            ..Default::default()
         };
-        let html = layout("<script>", &results_html(&r, 1));
-        assert!(!html.contains("<script>"));
+        let html = layout("<script>", &results_html(&r, 1, Some(false)));
+        // só o nosso próprio <script> pode existir
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert!(!html.contains("<img onerror"));
+        assert!(html.contains("&lt;script&gt;") && html.contains("ans-btn"));
     }
 }

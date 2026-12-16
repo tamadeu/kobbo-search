@@ -641,18 +641,20 @@ async fn search_debug(
         match tokio::task::spawn_blocking(move || svc.search(&qq, 0, 30)).await {
             Ok(Ok(r)) => {
                 out.push_str(&format!(
-                    r#"<p class="muted small">{} resultados em {} ms · score = bm25 × (1 + 0,3 × ln(1 + hostrank))</p>
-<table><thead><tr><th>#</th><th>Página</th><th class="right">score</th><th class="right">bm25</th><th class="right">hostrank</th></tr></thead><tbody>"#,
+                    r#"<p class="muted small">{} resultados em {} ms · score = fusão RRF (BM25 + semântica) × HostRank × cliques</p>
+<table><thead><tr><th>#</th><th>Página</th><th class="right">score</th><th class="right">bm25</th><th class="right">semântica</th><th class="right">hostrank</th><th class="right">cliques</th></tr></thead><tbody>"#,
                     fmt_int(r.total as u64),
                     r.took_ms
                 ));
                 for (i, h) in r.hits.iter().enumerate() {
                     out.push_str(&format!(
-                        r#"<tr><td>{}</td><td><a href="{url}" rel="noopener">{title}</a><div class="muted small">{url}</div></td><td class="right">{:.2}</td><td class="right">{:.2}</td><td class="right">{:.2}</td></tr>"#,
+                        r#"<tr><td>{}</td><td><a href="{url}" rel="noopener">{title}</a><div class="muted small">{url}</div></td><td class="right">{:.2}</td><td class="right">{}</td><td class="right">{}</td><td class="right">{:.2}</td><td class="right">×{:.2}</td></tr>"#,
                         i + 1,
                         h.score,
-                        h.bm25,
+                        h.bm25.map(|v| format!("{v:.2}")).unwrap_or_else(|| "—".into()),
+                        h.semantic.map(|v| format!("{v:.3}")).unwrap_or_else(|| "—".into()),
                         h.host_rank,
+                        h.click_boost,
                         url = html_escape(&h.url),
                         title = html_escape(if h.title.is_empty() { &h.url } else { &h.title }),
                     ));

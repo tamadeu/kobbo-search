@@ -37,6 +37,8 @@ pub enum Command {
     Serve {
         #[command(flatten)]
         storage: StorageConfig,
+        #[command(flatten)]
+        llm: LlmConfig,
         #[arg(long, env = "HTTP_ADDR", default_value = "0.0.0.0:8080")]
         addr: String,
     },
@@ -68,6 +70,15 @@ impl StorageConfig {
     pub fn index_path(&self) -> PathBuf {
         // v2: corpo armazenado para snippets
         self.data_dir.join("index-v2")
+    }
+    pub fn vectors_path(&self) -> PathBuf {
+        self.data_dir.join("vectors")
+    }
+    pub fn models_path(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+    pub fn vocab_path(&self) -> PathBuf {
+        self.data_dir.join("vocab.tsv")
     }
     pub fn hostrank_path(&self) -> PathBuf {
         self.data_dir.join("hostrank.tsv")
@@ -161,6 +172,12 @@ pub struct CrawlConfig {
     pub s3: S3Config,
 
     #[command(flatten)]
+    pub semantic: SemanticConfig,
+
+    #[command(flatten)]
+    pub llm: LlmConfig,
+
+    #[command(flatten)]
     pub clickhouse: ClickHouseConfig,
 }
 
@@ -195,4 +212,65 @@ pub struct ClickHouseConfig {
     pub clickhouse_password: String,
     #[arg(long, env = "CLICKHOUSE_DATABASE", default_value = "kobbo_search")]
     pub clickhouse_database: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SemanticConfig {
+    /// Busca semântica (embeddings locais). Desligue com SEMANTIC=false
+    #[arg(long, env = "SEMANTIC", default_value_t = true, action = clap::ArgAction::Set)]
+    pub semantic: bool,
+    /// Modelo de embeddings (formato BERT/e5 do Hugging Face)
+    #[arg(
+        long,
+        env = "EMBED_MODEL",
+        default_value = "intfloat/multilingual-e5-small"
+    )]
+    pub embed_model: String,
+    /// De onde baixar os arquivos do modelo (padrão: Hugging Face)
+    #[arg(long, env = "EMBED_MODEL_URL")]
+    pub embed_model_url: Option<String>,
+    /// Tokens por documento no embedding (mais = mais lento)
+    #[arg(long, env = "EMBED_MAX_TOKENS", default_value_t = 256)]
+    pub embed_max_tokens: usize,
+    /// Páginas por lote de embedding
+    #[arg(long, env = "EMBED_BATCH", default_value_t = 8)]
+    pub embed_batch: usize,
+    /// Similaridade mínima (cosseno) para um resultado semântico entrar
+    #[arg(long, env = "SEMANTIC_MIN_SIM", default_value_t = 0.80)]
+    pub semantic_min_sim: f32,
+}
+
+impl SemanticConfig {
+    pub fn model_url(&self) -> String {
+        self.embed_model_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("https://huggingface.co/{}/resolve/main", self.embed_model))
+    }
+    pub fn model_dir_name(&self) -> String {
+        self.embed_model.replace('/', "__")
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct LlmConfig {
+    /// API compatível com OpenAI, ex: https://api.openai.com/v1 (vazio = resposta com IA desligada)
+    #[arg(long, env = "LLM_API_URL")]
+    pub llm_api_url: Option<String>,
+    #[arg(long, env = "LLM_API_KEY", hide_env_values = true)]
+    pub llm_api_key: Option<String>,
+    #[arg(long, env = "LLM_MODEL", default_value = "gpt-4o-mini")]
+    pub llm_model: String,
+    /// Respostas geradas ao mesmo tempo
+    #[arg(long, env = "LLM_MAX_CONCURRENT", default_value_t = 3)]
+    pub llm_max_concurrent: usize,
+    /// Respostas por IP por hora (as que vêm do cache não contam)
+    #[arg(long, env = "LLM_RATE_PER_HOUR", default_value_t = 30)]
+    pub llm_rate_per_hour: u32,
+}
+
+impl LlmConfig {
+    pub fn enabled(&self) -> bool {
+        self.llm_api_url.as_deref().is_some_and(|u| !u.is_empty())
+    }
 }

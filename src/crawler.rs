@@ -4,19 +4,24 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use crate::answer::AnswerService;
 use crate::clickhouse::{ClickHouse, CrawlLogRow, LinkRow, Row, ts_now};
 use crate::config::CrawlConfig;
+use crate::embed::{self, Semantic};
 use crate::index::{IndexDoc, Indexer, SearchService};
 use crate::parse::parse_html;
 use crate::rank::HostRanks;
 use crate::robots::RobotsCache;
+use crate::signals::Signals;
 use crate::store::{FrontierItem, PageMeta, Store, now_ms};
 use crate::urlnorm;
+use crate::vectors::VectorIndex;
+use crate::vocab::Vocab;
 use crate::warc::{WarcResponse, WarcWriter};
 use crate::{simhash, sitemap};
 
@@ -43,6 +48,12 @@ pub struct Crawler {
     /// Contagem da fronteira calculada em segundo plano (total, prontas, quando)
     frontier_cache: RwLock<Option<(u64, u64, Instant)>>,
     rank_running: AtomicBool,
+    pub semantic: Arc<OnceLock<Arc<Semantic>>>,
+    semantic_status: RwLock<String>,
+    pub vocab: Arc<Vocab>,
+    pub signals: Arc<Signals>,
+    embedded: AtomicU64,
+    search: OnceLock<Arc<SearchService>>,
 }
 
 const RECENT_MAX: usize = 300;
@@ -81,6 +92,11 @@ pub struct CrawlerStats {
     pub clickhouse_enabled: bool,
     pub blocked_hosts: usize,
     pub rank_running: bool,
+    pub semantic_status: String,
+    pub vectors: u64,
+    pub embedded: u64,
+    pub embed_queue: u64,
+    pub vocab_words: usize,
 }
 
 #[derive(Serialize)]
@@ -142,6 +158,8 @@ impl Crawler {
         let indexer = Indexer::open(&cfg.storage.index_path())?;
         let ch = ClickHouse::start(&cfg.clickhouse, http.clone());
         let robots = RobotsCache::new(cfg.robots_agent.clone());
+        let semantic_on = cfg.semantic.semantic;
+        let vocab_path = cfg.storage.vocab_path();
         let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
         let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
         if paused {
@@ -169,7 +187,149 @@ impl Crawler {
             blocked: RwLock::new(blocked),
             frontier_cache: RwLock::new(None),
             rank_running: AtomicBool::new(false),
+            semantic: Arc::new(OnceLock::new()),
+            semantic_status: RwLock::new(if semantic_on {
+                "aguardando".into()
+            } else {
+                "desligada".into()
+            }),
+            vocab: Arc::new(Vocab::load(vocab_path)),
+            signals: Arc::new(Signals::default()),
+            embedded: AtomicU64::new(0),
+            search: OnceLock::new(),
         }))
+    }
+
+    // ---------- busca semântica ----------
+
+    /// Baixa/carrega o modelo, abre o índice vetorial e liga o worker de embeddings.
+    fn spawn_semantic(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let set_status = |s: &str| *self.semantic_status.write().unwrap() = s.to_owned();
+            let sc = self.cfg.semantic.clone();
+            let dir = self.cfg.storage.models_path().join(sc.model_dir_name());
+            set_status("baixando modelo");
+            if let Err(e) = embed::ensure_model(&dir, &sc.model_url()).await {
+                warn!("modelo de embeddings: {e:#}");
+                set_status(&format!("erro ao baixar o modelo: {e}"));
+                return;
+            }
+            set_status("carregando modelo");
+            let (vec_dir, max_tokens, min_sim) = (
+                self.cfg.storage.vectors_path(),
+                sc.embed_max_tokens,
+                sc.semantic_min_sim,
+            );
+            let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<Semantic> {
+                let embedder = embed::Embedder::load(&dir, max_tokens)?;
+                let vectors = VectorIndex::open(&vec_dir, embedder.dims)?;
+                Ok(Semantic {
+                    embedder,
+                    vectors,
+                    min_sim,
+                })
+            })
+            .await;
+            let sem = match loaded {
+                Ok(Ok(s)) => Arc::new(s),
+                Ok(Err(e)) => {
+                    warn!("carregando busca semântica: {e:#}");
+                    set_status(&format!("erro: {e}"));
+                    return;
+                }
+                Err(e) => {
+                    set_status(&format!("erro: {e}"));
+                    return;
+                }
+            };
+            let _ = self.semantic.set(sem.clone());
+            set_status("pronta");
+            info!(vetores = sem.vectors.len(), "busca semântica pronta");
+
+            // primeira vez: gera vetores para o que já está no índice
+            if sem.vectors.len() == 0 && self.store.embed_queue_len() == 0 {
+                match self.enqueue_all_for_embedding().await {
+                    Ok(n) if n > 0 => {
+                        info!(paginas = n, "gerando embeddings das páginas já indexadas")
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!("enfileirando embeddings: {e:#}"),
+                }
+            }
+            self.embedding_worker(sem).await;
+        });
+    }
+
+    async fn embedding_worker(self: Arc<Self>, sem: Arc<Semantic>) {
+        let batch = self.cfg.semantic.embed_batch.max(1);
+        while !self.stop.load(Ordering::SeqCst) {
+            let items = match self.store.peek_embed(batch) {
+                Ok(i) => i,
+                Err(e) => {
+                    warn!("fila de embeddings: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            if items.is_empty() {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            let sem2 = sem.clone();
+            let texts: Vec<String> = items.iter().map(|(_, _, t)| t.clone()).collect();
+            let res = tokio::task::spawn_blocking(move || sem2.embedder.embed(&texts)).await;
+            match res {
+                Ok(Ok(vecs)) => {
+                    for ((_, url, _), v) in items.iter().zip(vecs) {
+                        if let Err(e) = sem.vectors.add(url, &v) {
+                            warn!(url, "vetor: {e:#}");
+                        }
+                    }
+                    self.embedded
+                        .fetch_add(items.len() as u64, Ordering::Relaxed);
+                }
+                Ok(Err(e)) => warn!("embedding falhou (lote descartado): {e:#}"),
+                Err(e) => warn!("embedding falhou (lote descartado): {e}"),
+            }
+            let keys: Vec<Vec<u8>> = items.into_iter().map(|(k, _, _)| k).collect();
+            if let Err(e) = self.store.remove_embed(&keys) {
+                warn!("fila de embeddings: {e:#}");
+            }
+        }
+    }
+
+    /// Coloca todas as páginas do índice na fila de embeddings. Retorna quantas.
+    pub async fn enqueue_all_for_embedding(self: &Arc<Self>) -> anyhow::Result<usize> {
+        let Some(svc) = self.search.get().cloned() else {
+            anyhow::bail!("índice não aberto")
+        };
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut err = None;
+            let n = svc.for_each_doc(|url, t, d, b| {
+                if err.is_none() {
+                    if let Err(e) = me.store.enqueue_embed(url, &embed::passage_text(t, d, b)) {
+                        err = Some(e);
+                    }
+                }
+            })?;
+            match err {
+                Some(e) => Err(e),
+                None => Ok(n),
+            }
+        })
+        .await?
+    }
+
+    fn save_side_indexes(&self) {
+        self.vocab.save();
+        if let Some(s) = self.semantic.get() {
+            match s.vectors.save() {
+                Ok(true) => debug!(vetores = s.vectors.len(), "índice vetorial gravado"),
+                Ok(false) => {}
+                Err(e) => warn!("gravando índice vetorial: {e:#}"),
+            }
+        }
     }
 
     // ---------- controles usados pela área admin ----------
@@ -196,6 +356,15 @@ impl Crawler {
             clickhouse_enabled: self.ch.enabled(),
             blocked_hosts: self.blocked.read().unwrap().len(),
             rank_running: self.rank_running.load(Ordering::Relaxed),
+            semantic_status: self.semantic_status.read().unwrap().clone(),
+            vectors: self
+                .semantic
+                .get()
+                .map(|s| s.vectors.len() as u64)
+                .unwrap_or(0),
+            embedded: self.embedded.load(Ordering::Relaxed),
+            embed_queue: self.store.embed_queue_len(),
+            vocab_words: self.vocab.len(),
         }
     }
 
@@ -402,15 +571,76 @@ impl Crawler {
 
         self.spawn_frontier_counter();
 
-        // API/página de busca no mesmo processo
-        if let Some(addr) = self.cfg.http_addr.clone().filter(|a| !a.is_empty()) {
-            let svc = SearchService::open(
-                &self.cfg.storage.index_path(),
-                HostRanks::load(self.cfg.storage.hostrank_path()),
-            )?;
+        // serviço de busca (usado pela API e para popular vocabulário/vetores)
+        let svc = Arc::new(SearchService::open(
+            &self.cfg.storage.index_path(),
+            HostRanks::load(self.cfg.storage.hostrank_path()),
+            self.vocab.clone(),
+            self.signals.clone(),
+            self.semantic.clone(),
+        )?);
+        let _ = self.search.set(svc.clone());
+
+        // vocabulário vazio com índice cheio (1ª execução desta versão): popula a partir do índice
+        if self.vocab.len() == 0 && svc.num_docs() > 0 {
+            let (v, s2) = (self.vocab.clone(), svc.clone());
+            tokio::task::spawn_blocking(move || {
+                let n = s2
+                    .for_each_doc(|_, t, d, b| v.add_document(t, d, b))
+                    .unwrap_or(0);
+                v.save();
+                info!(
+                    documentos = n,
+                    palavras = v.len(),
+                    "vocabulário montado a partir do índice"
+                );
+            });
+        }
+
+        if self.cfg.semantic.semantic {
+            self.clone().spawn_semantic();
+        }
+
+        // grava vocabulário e vetores de tempos em tempos
+        {
             let me = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = crate::server::serve(&addr, Arc::new(svc), Some(me)).await {
+                let mut t = tokio::time::interval(Duration::from_secs(300));
+                t.tick().await;
+                loop {
+                    t.tick().await;
+                    let me2 = me.clone();
+                    let _ = tokio::task::spawn_blocking(move || me2.save_side_indexes()).await;
+                }
+            });
+        }
+
+        // buscas populares e cliques (ClickHouse)
+        if self.ch.enabled() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                loop {
+                    match me.signals.refresh(&me.ch).await {
+                        Ok((q, u)) => debug!(buscas = q, urls = u, "sinais de uso atualizados"),
+                        Err(e) => debug!("sinais de uso: {e:#}"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            });
+        }
+
+        // API/página de busca no mesmo processo
+        if let Some(addr) = self.cfg.http_addr.clone().filter(|a| !a.is_empty()) {
+            let me = self.clone();
+            let ch = self.ch.clone();
+            let answer = AnswerService::new(self.cfg.llm.clone());
+            if let Some(a) = &answer {
+                info!(modelo = a.model(), "resposta com IA ligada");
+            }
+            let svc2 = svc.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::server::serve(&addr, svc2, Some(me), ch, answer).await {
                     warn!("servidor HTTP parou: {e:#}");
                 }
             });
@@ -499,6 +729,10 @@ impl Crawler {
         }
 
         info!("parando: aguardando requisições em andamento");
+        {
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || me.save_side_indexes()).await;
+        }
         let _all = sem.acquire_many(self.cfg.max_concurrency as u32).await?;
         self.indexer.commit()?;
         self.warc.finish().await?;
@@ -715,6 +949,15 @@ impl Crawler {
 
         let should_index = skip_reason.is_none();
         if should_index {
+            let title = parsed.title.as_deref().unwrap_or_default();
+            let desc = parsed.description.as_deref().unwrap_or_default();
+            self.vocab.add_document(title, desc, &parsed.text);
+            if self.cfg.semantic.semantic {
+                self.store.enqueue_embed(
+                    final_url.as_str(),
+                    &embed::passage_text(title, desc, &parsed.text),
+                )?;
+            }
             self.indexer.upsert(&IndexDoc {
                 url: final_url.as_str(),
                 host: &src_host,
