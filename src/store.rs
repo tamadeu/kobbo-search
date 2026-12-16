@@ -85,6 +85,14 @@ pub struct Store {
     enqueue_lock: Mutex<()>,
 }
 
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn is_lock_error(e: &rocksdb::Error) -> bool {
+    let m = e.to_string().to_ascii_lowercase();
+    m.contains("lock")
+        && (m.contains("temporarily unavailable") || m.contains("hold") || m.contains("lock file"))
+}
+
 pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -102,13 +110,41 @@ impl Store {
                 .unwrap_or(2),
         );
 
-        let cfs = ALL_CFS.map(|name| {
-            let mut o = Options::default();
-            o.set_compression_type(rocksdb::DBCompressionType::Lz4);
-            ColumnFamilyDescriptor::new(name, o)
-        });
-        let db = DB::open_cf_descriptors(&opts, path, cfs)
-            .with_context(|| format!("abrindo RocksDB em {}", path.display()))?;
+        let descriptors = || {
+            ALL_CFS.map(|name| {
+                let mut o = Options::default();
+                o.set_compression_type(rocksdb::DBCompressionType::Lz4);
+                ColumnFamilyDescriptor::new(name, o)
+            })
+        };
+
+        // Outro processo com o mesmo volume (ex: deploy "start-first" com o container
+        // antigo ainda no ar) segura o arquivo LOCK. Espera um pouco antes de desistir.
+        let started = std::time::Instant::now();
+        let db = loop {
+            match DB::open_cf_descriptors(&opts, path, descriptors()) {
+                Ok(db) => break db,
+                Err(e) if is_lock_error(&e) && started.elapsed() < LOCK_WAIT => {
+                    tracing::warn!(
+                        "RocksDB em uso por outro processo; aguardando liberar ({}s)",
+                        started.elapsed().as_secs()
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+                Err(e) if is_lock_error(&e) => anyhow::bail!(
+                    "RocksDB em {} está travado por outro processo há {}s ({e}). Provável causa: \
+                     dois containers usando o mesmo volume. No Dokploy, configure o update do \
+                     serviço como stop-first (Advanced > Swarm Settings > Update Config) e \
+                     mantenha 1 réplica.",
+                    path.display(),
+                    LOCK_WAIT.as_secs()
+                ),
+                Err(e) => {
+                    return Err(anyhow::Error::from(e))
+                        .with_context(|| format!("abrindo RocksDB em {}", path.display()));
+                }
+            }
+        };
 
         // seq começa no relógio em ns para não colidir com chaves de execuções anteriores
         let seq = AtomicU64::new(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64);
@@ -401,5 +437,26 @@ mod tests {
         // trocar o hash remove o antigo
         s.put_simhash(&a, !h, Some(h)).unwrap();
         assert!(s.find_near_duplicate(&b, h).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn second_open_reports_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = Store::open(dir.path()).unwrap();
+        // abre direto (sem a espera) para ver a mensagem que o RocksDB dá
+        let opts = {
+            let mut o = Options::default();
+            o.create_if_missing(true);
+            o
+        };
+        let err = DB::open(&opts, dir.path())
+            .err()
+            .expect("deveria falhar com LOCK");
+        assert!(is_lock_error(&err), "mensagem: {err}");
     }
 }
