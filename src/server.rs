@@ -193,15 +193,15 @@ fn layout(q: &str, body: &str) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <style>
-:root{{--bg:#fff;--fg:#1d1d1f;--muted:#6b6b70;--line:#e5e5ea;--accent:#1f4fd8;--link:#1a0dab;--soft:#f4f4f6}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#111214;--fg:#e8e8ea;--muted:#9a9aa2;--line:#2a2b30;--accent:#7aa2ff;--link:#8ab4f8;--soft:#1b1c20}}}}
+:root{{--bg:#fff;--fg:#1d1d1f;--muted:#6b6b70;--line:#e5e5ea;--accent:#1f4fd8;--link:#1a0dab;--soft:#f4f4f6;--btn:#fff}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#111214;--fg:#e8e8ea;--muted:#9a9aa2;--line:#2a2b30;--accent:#7aa2ff;--link:#8ab4f8;--soft:#1b1c20;--btn:#0b1020}}}}
 *{{box-sizing:border-box}}body{{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}}
 .logo{{font-weight:800;letter-spacing:-.03em;color:var(--fg);text-decoration:none;font-size:22px}}.logo span{{color:var(--accent);font-weight:500;margin-left:2px}}
 .logo.big{{font-size:56px;margin:0 0 28px}}
 .home{{min-height:80vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px}}
 .box{{display:flex;width:100%;max-width:640px;border:1px solid var(--line);border-radius:999px;overflow:hidden;background:var(--soft)}}
 .box input{{flex:1;border:0;padding:14px 20px;font:inherit;background:transparent;color:var(--fg);outline:none;min-width:0}}
-.box button{{border:0;padding:0 22px;font:inherit;font-weight:600;background:var(--accent);color:#fff;cursor:pointer}}
+.box button{{border:0;padding:0 22px;font:inherit;font-weight:600;background:var(--accent);color:var(--btn);cursor:pointer}}
 .box.small input{{padding:10px 16px}}
 .top{{display:flex;gap:24px;align-items:center;padding:16px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}}
 .top .box{{max-width:600px;flex:1}}
@@ -213,6 +213,7 @@ fn layout(q: &str, body: &str) -> String {
 .snippet{{margin:6px 0 0;font-size:15px;color:var(--fg);opacity:.9}}.snippet b{{font-weight:700}}
 .pager{{display:flex;gap:14px;flex-wrap:wrap;margin-top:32px}}.pager a{{color:var(--link);text-decoration:none}}
 .empty{{margin-top:32px}}
+@media (max-width:640px){{.top{{gap:12px;padding:12px 16px}}.top .box{{flex-basis:100%}}.results{{margin-left:0;padding:4px 16px 40px}}.logo.big{{font-size:44px}}.hit .title{{font-size:18px}}}}
 </style></head><body>
 {header}
 <div class="{cls}">{body}</div>
