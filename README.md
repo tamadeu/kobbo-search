@@ -108,26 +108,35 @@ multiplicados por `1 + 0,3 × ln(1 + hostrank)` e pelo reforço de cliques.
 Em `/admin`, protegida pela variável `ADMIN_PASSWORD` (sem ela, a área fica desligada).
 Use uma senha longa: o login fica no mesmo domínio público da busca.
 
-- **Painel** ao vivo (atualiza a cada 5s): páginas buscadas, taxa, indexadas, documentos no
-  índice, erros, requisições em andamento, fronteira (total e prontas), WARCs pendentes
-- **Controles**: pausar/retomar o crawl (o estado sobrevive a restart), recalcular o HostRank,
-  commit do índice
-- **Sementes**: cole URLs, uma por linha
-- **Remover URL** do índice
-- **Hosts**: bloquear um domínio (e subdomínios). O crawler para de visitar e as páginas saem do
-  índice na hora. Dá para liberar depois
+É um app React com [shadcn/ui](https://ui.shadcn.com) (Vite + Tailwind v4 + Radix + Recharts)
+em `admin-ui/`, compilado no Docker e **embutido no binário** (rust-embed): continua sendo um
+único container. O app conversa com o servidor por APIs JSON em `/admin/api/*`.
+
+- **Painel** ao vivo (5 s): documentos no índice, páginas buscadas, ritmo, erros, fronteira,
+  requisições em andamento, WARCs pendentes; gráfico do ritmo do crawl; status da busca
+  semântica (vetores, fila de embeddings, vocabulário)
+- **Ações**: pausar/retomar (sobrevive a restart), recalcular HostRank, commit do índice,
+  gerar embeddings de tudo, adicionar sementes, remover URL do índice
 - **Atividade**: últimas 300 URLs buscadas, com filtro de erros
-- **Busca semântica**: status do modelo, vetores, fila de embeddings e vocabulário no painel;
-  botão "Gerar embeddings de tudo"
-- **Buscas** (com ClickHouse): totais, mais buscadas com CTR, buscas sem resultado, cliques
-  por posição e últimas buscas, em 1/7/30/90 dias
+- **Buscas** (com ClickHouse): totais, gráfico diário de buscas e cliques, cliques por posição,
+  mais buscadas com CTR, buscas sem resultado, últimas buscas (1/7/30/90 dias)
 - **Depurar**: resultados com score, BM25, similaridade semântica, HostRank e cliques
+- **Hosts**: bloquear/liberar domínios (e subdomínios), com remoção imediata do índice
+- Tema claro/escuro/sistema e layout para celular (menu lateral vira gaveta)
 
 Os controles do crawler só existem quando a API roda dentro do `crawl` (`HTTP_ADDR`). No
-comando `serve` ficam o total do índice e a busca de depuração.
+comando `serve` ficam o total do índice, Buscas e Depurar.
 
 Sessão em memória (cookie `HttpOnly`, `SameSite=Strict`, `Secure` atrás de HTTPS): um redeploy
-desloga. A página tem `noindex`.
+desloga. As páginas têm `noindex`.
+
+### Desenvolvendo o admin
+
+```bash
+cd admin-ui && npm install
+KOBBO_URL=http://localhost:8080 npm run dev   # proxy de /admin/api para um crawl local
+npm run build                                  # gera admin-ui/dist, embutido no próximo cargo build
+```
 
 ## Deploy no Dokploy
 
@@ -163,7 +172,9 @@ cargo test
 DATA_DIR=./data SEEDS=https://exemplo.com.br/ cargo run -- crawl
 ```
 
-Compilar exige `clang`/`libclang` e `cmake` (por causa do RocksDB).
+Compilar exige `clang`/`libclang`, `cmake` e `g++` (RocksDB e USearch). Sem
+`admin-ui/dist`, o `build.rs` cria uma página provisória para o admin; rode `npm run build` em
+`admin-ui/` para ter o app de verdade.
 
 ## Próximos passos
 

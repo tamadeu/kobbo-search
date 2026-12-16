@@ -1,13 +1,25 @@
+# ---- admin (React + Vite + shadcn/ui) ----
+FROM node:22-bookworm-slim AS ui
+WORKDIR /ui
+COPY admin-ui/package.json admin-ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY admin-ui/ ./
+RUN npm run build
+
 # ---- build ----
 FROM rust:1-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev cmake g++ \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-# cache de dependências (RocksDB e Tantivy demoram para compilar)
+# cache de dependências (RocksDB, Tantivy, Candle e USearch demoram para compilar)
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
 
+# tudo que o binário embute: schema do ClickHouse, admin compilado e o código
+COPY build.rs ./
+COPY sql ./sql
+COPY --from=ui /ui/dist ./admin-ui/dist
 COPY src ./src
 RUN touch src/main.rs && cargo build --release
 

@@ -1,0 +1,129 @@
+// Cliente das APIs /admin/api/* servidas pelo binário Rust.
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/admin/api${path}`, {
+    method,
+    credentials: "same-origin",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event("kobbo:unauthorized"))
+    throw new ApiError(res.status, data?.error ?? `HTTP ${res.status}`)
+  }
+  return data as T
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>("GET", path),
+  post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
+}
+
+export type Me = {
+  authenticated: boolean
+  mode: "crawl" | "serve"
+  version: string
+  semantic: boolean
+  answer: boolean
+  clickhouse: boolean
+}
+
+export type Stats = {
+  mode: "crawl" | "serve"
+  version: string
+  started_at?: string
+  uptime_secs?: number
+  paused?: boolean
+  pages?: number
+  indexed?: number
+  errors?: number
+  in_flight?: number
+  max_concurrency?: number
+  pages_per_sec?: number
+  index_docs: number
+  warc_pending_files?: number
+  warc_pending_bytes?: number
+  s3_enabled?: boolean
+  clickhouse_enabled?: boolean
+  blocked_hosts?: number
+  rank_running?: boolean
+  semantic_status?: string
+  vectors?: number
+  embedded?: number
+  embed_queue?: number
+  vocab_words?: number
+  frontier_total?: number
+  frontier_ready?: number
+  frontier_age_secs?: number
+}
+
+export type Config = {
+  user_agent: string
+  max_concurrency: number
+  per_host_delay_ms: number
+  max_depth: number
+  allowed_host_suffixes: string[]
+  recrawl_days: number
+  recrawl_min_days: number
+  recrawl_max_days: number
+  follow_sitemaps: boolean
+  rank_every_secs: number
+  s3_bucket: string
+  data_dir: string
+} | null
+
+export type Fetch = {
+  ts: string
+  url: string
+  host: string
+  status: number
+  depth: number
+  ms: number
+  bytes: number
+  indexed: boolean
+  error: string
+}
+
+export type Hit = {
+  url: string
+  host: string
+  title: string
+  snippet: string
+  score: number
+  bm25: number | null
+  semantic: number | null
+  host_rank: number
+  click_boost: number
+}
+
+export type SearchResults = {
+  query: string
+  total: number
+  took_ms: number
+  hits: Hit[]
+  semantic: boolean
+  did_you_mean: string | null
+  corrected_from: string | null
+}
+
+export type SearchesReport =
+  | { enabled: false }
+  | {
+      enabled: true
+      days: number
+      totals: { searches: number; unique: number; zero: number; semantic: number; clicks: number }
+      daily: { day: string; searches: number; zero: number; clicks: number }[]
+      top: { query: string; count: number; results: number; clicks: number }[]
+      zero: { query: string; count: number }[]
+      positions: { position: number; clicks: number }[]
+      recent: { ts: string; query: string; results: number; took_ms: number; semantic: boolean }[]
+    }
+
+export type ActionResult = { ok: true; message: string }
