@@ -10,8 +10,9 @@ use tracing::{debug, info, warn};
 
 use crate::clickhouse::{ClickHouse, CrawlLogRow, LinkRow, Row, ts_now};
 use crate::config::CrawlConfig;
-use crate::index::{IndexDoc, Indexer};
+use crate::index::{IndexDoc, Indexer, SearchService};
 use crate::parse::parse_html;
+use crate::rank::HostRanks;
 use crate::robots::RobotsCache;
 use crate::store::{FrontierItem, PageMeta, Store, now_ms};
 use crate::urlnorm;
@@ -143,6 +144,40 @@ impl Crawler {
                     if let Err(e) = me.indexer.commit() {
                         warn!("commit do índice falhou: {e:#}");
                     }
+                }
+            });
+        }
+
+        // API/página de busca no mesmo processo
+        if let Some(addr) = self.cfg.http_addr.clone().filter(|a| !a.is_empty()) {
+            let svc = SearchService::open(
+                &self.cfg.storage.index_path(),
+                HostRanks::load(self.cfg.storage.hostrank_path()),
+            )?;
+            tokio::spawn(async move {
+                if let Err(e) = crate::server::serve(&addr, Arc::new(svc)).await {
+                    warn!("servidor HTTP parou: {e:#}");
+                }
+            });
+        }
+
+        // HostRank periódico (precisa do grafo no ClickHouse)
+        if self.ch.enabled() && self.cfg.rank_every_secs > 0 {
+            let me = self.clone();
+            tokio::spawn(async move {
+                // primeira rodada depois de 10 min, para já existir algum grafo
+                tokio::time::sleep(Duration::from_secs(600.min(me.cfg.rank_every_secs))).await;
+                loop {
+                    if let Err(e) = crate::rank::compute_from_clickhouse(
+                        &me.cfg.clickhouse,
+                        &me.http,
+                        &me.cfg.storage.hostrank_path(),
+                    )
+                    .await
+                    {
+                        warn!("HostRank falhou: {e:#}");
+                    }
+                    tokio::time::sleep(Duration::from_secs(me.cfg.rank_every_secs)).await;
                 }
             });
         }

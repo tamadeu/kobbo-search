@@ -3,7 +3,9 @@ mod config;
 mod crawler;
 mod index;
 mod parse;
+mod rank;
 mod robots;
+mod server;
 mod store;
 mod urlnorm;
 mod warc;
@@ -50,27 +52,52 @@ async fn main() -> Result<()> {
             query,
             limit,
         } => {
-            let (total, hits) = index::search(&storage.index_path(), &query, limit)?;
+            let svc = index::SearchService::open(
+                &storage.index_path(),
+                rank::HostRanks::load(storage.hostrank_path()),
+            )?;
+            let r = svc.search(&query, 0, limit)?;
             println!(
-                "{} resultados mostrados ({total} documentos no índice)\n",
-                hits.len()
+                "{} de {} resultados em {} ms\n",
+                r.hits.len(),
+                r.total,
+                r.took_ms
             );
-            for (i, h) in hits.iter().enumerate() {
+            for (i, h) in r.hits.iter().enumerate() {
+                let title = if h.title.is_empty() { &h.url } else { &h.title };
                 println!(
-                    "{:>2}. {}  [{:.2}]",
+                    "{:>2}. {title}  [score {:.2} | bm25 {:.2} | hostrank {:.2}]",
                     i + 1,
-                    if h.title.is_empty() { &h.url } else { &h.title },
-                    h.score
+                    h.score,
+                    h.bm25,
+                    h.host_rank
                 );
                 println!("    {}", h.url);
-                if !h.description.is_empty() {
-                    println!(
-                        "    {}",
-                        h.description.chars().take(160).collect::<String>()
-                    );
+                let snippet = h.snippet.replace("<b>", "").replace("</b>", "");
+                if !snippet.is_empty() {
+                    println!("    {snippet}");
                 }
                 println!();
             }
+        }
+        Command::Serve { storage, addr } => {
+            let svc = index::SearchService::open(
+                &storage.index_path(),
+                rank::HostRanks::load(storage.hostrank_path()),
+            )?;
+            server::serve(&addr, std::sync::Arc::new(svc)).await?;
+        }
+        Command::Rank {
+            storage,
+            clickhouse,
+        } => {
+            let http = reqwest::Client::new();
+            let n =
+                rank::compute_from_clickhouse(&clickhouse, &http, &storage.hostrank_path()).await?;
+            println!(
+                "HostRank calculado para {n} hosts em {}",
+                storage.hostrank_path().display()
+            );
         }
         Command::Stats { storage } => {
             let store = store::Store::open(&storage.rocksdb_path())?;

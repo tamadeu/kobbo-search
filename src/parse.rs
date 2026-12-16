@@ -43,6 +43,9 @@ const BLOCK_TAGS: &[&str] = &[
     "dd",
     "dt",
 ];
+const INLINE_TAGS: &[&str] = &[
+    "b", "i", "em", "strong", "u", "span", "small", "mark", "sub", "sup", "abbr", "code",
+];
 const MAX_TEXT_CHARS: usize = 200_000;
 const MAX_LINKS: usize = 1_000;
 
@@ -165,6 +168,9 @@ fn collect_text(el: ElementRef, out: &mut String) {
                 }
                 if BLOCK_TAGS.contains(&name) {
                     out.push('\n');
+                } else if !INLINE_TAGS.contains(&name) {
+                    // links, botões etc. colados no HTML não devem grudar as palavras
+                    out.push(' ');
                 }
             }
             _ => {}
@@ -193,6 +199,7 @@ mod tests {
         assert_eq!(p.description.as_deref(), Some("Uma página"));
         assert_eq!(p.lang.as_deref(), Some("pt-br"));
         assert!(p.text.contains("Texto aqui"));
+        assert!(p.text.contains("Sobre dup"), "texto: {}", p.text);
         assert!(!p.text.contains("não indexar"));
         assert_eq!(p.links.len(), 1);
         assert_eq!(p.links[0].as_str(), "https://site.com.br/sobre");

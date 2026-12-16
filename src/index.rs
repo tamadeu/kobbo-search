@@ -3,17 +3,20 @@
 
 use anyhow::{Context, Result};
 use std::path::Path;
-use std::sync::Mutex;
-use tantivy::collector::TopDocs;
+use std::sync::{Arc, Mutex};
+
+use crate::rank::HostRanks;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::query::QueryParser;
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
+use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{
     AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer,
     TextAnalyzer,
 };
-use tantivy::{Index, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
 const TOKENIZER: &str = "pt";
 
@@ -36,14 +39,17 @@ fn schema() -> (Schema, Fields) {
     let text_stored = TextOptions::default()
         .set_indexing_options(indexing.clone())
         .set_stored();
-    let text_only = TextOptions::default().set_indexing_options(indexing);
+    // corpo armazenado (comprimido no docstore) para gerar snippets
+    let text_stored_body = TextOptions::default()
+        .set_indexing_options(indexing)
+        .set_stored();
 
     let fields = Fields {
         url: b.add_text_field("url", STRING | STORED),
         host: b.add_text_field("host", STRING | STORED),
         title: b.add_text_field("title", text_stored.clone()),
         description: b.add_text_field("description", text_stored),
-        body: b.add_text_field("body", text_only),
+        body: b.add_text_field("body", text_stored_body),
         lang: b.add_text_field("lang", STRING | STORED),
         fetched_at: b.add_i64_field("fetched_at", FAST | STORED),
     };
@@ -131,47 +137,145 @@ impl Indexer {
     }
 }
 
+#[derive(Debug, serde::Serialize)]
 pub struct Hit {
-    pub score: f32,
     pub url: String,
+    pub host: String,
     pub title: String,
-    pub description: String,
+    /// HTML com os termos em <b>, já escapado
+    pub snippet: String,
+    pub score: f32,
+    pub bm25: f32,
+    pub host_rank: f32,
 }
 
-pub fn search(path: &Path, query: &str, limit: usize) -> Result<(usize, Vec<Hit>)> {
-    let (index, f) = open_index(path)?;
-    let reader = index
-        .reader_builder()
-        .reload_policy(ReloadPolicy::Manual)
-        .try_into()?;
-    let searcher = reader.searcher();
+#[derive(Debug, serde::Serialize)]
+pub struct SearchResults {
+    pub query: String,
+    pub total: usize,
+    pub offset: usize,
+    pub took_ms: u64,
+    pub hits: Vec<Hit>,
+}
 
-    let mut qp = QueryParser::for_index(&index, vec![f.title, f.description, f.body]);
-    qp.set_field_boost(f.title, 3.0);
-    qp.set_field_boost(f.description, 1.5);
-    let (q, _errors) = qp.parse_query_lenient(query);
+/// Quantos candidatos do BM25 entram no reranking.
+const RERANK_CANDIDATES: usize = 200;
 
-    let top = searcher.search(&q, &TopDocs::with_limit(limit).order_by_score())?;
-    let total = searcher.num_docs() as usize;
-    let get = |doc: &TantivyDocument, field: Field| {
-        doc.get_first(field)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let hits = top
-        .into_iter()
-        .map(|(score, addr)| {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            Ok(Hit {
-                score,
-                url: get(&doc, f.url),
-                title: get(&doc, f.title),
-                description: get(&doc, f.description),
-            })
+pub struct SearchService {
+    index: Index,
+    reader: IndexReader,
+    fields: Fields,
+    ranks: Arc<HostRanks>,
+}
+
+impl SearchService {
+    pub fn open(path: &Path, ranks: Arc<HostRanks>) -> Result<Self> {
+        let (index, fields) = open_index(path)?;
+        // recarrega sozinho quando o crawler (mesmo ou outro processo) faz commit
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .try_into()?;
+        Ok(Self {
+            index,
+            reader,
+            fields,
+            ranks,
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((total, hits))
+    }
+
+    pub fn num_docs(&self) -> u64 {
+        self.reader.searcher().num_docs()
+    }
+
+    pub fn search(&self, query: &str, offset: usize, limit: usize) -> Result<SearchResults> {
+        let started = std::time::Instant::now();
+        let f = self.fields;
+        let query_str = query.trim();
+        let mut res = SearchResults {
+            query: query_str.to_owned(),
+            total: 0,
+            offset,
+            took_ms: 0,
+            hits: vec![],
+        };
+        if query_str.is_empty() {
+            return Ok(res);
+        }
+        let searcher = self.reader.searcher();
+
+        let mut qp = QueryParser::for_index(&self.index, vec![f.title, f.description, f.body]);
+        qp.set_field_boost(f.title, 3.0);
+        qp.set_field_boost(f.description, 1.5);
+        qp.set_conjunction_by_default(); // todos os termos precisam aparecer
+        let (q, _errors) = qp.parse_query_lenient(query_str);
+
+        let want = (offset + limit).max(RERANK_CANDIDATES);
+        let (top, total) =
+            searcher.search(&q, &(TopDocs::with_limit(want).order_by_score(), Count))?;
+        res.total = total;
+
+        let mut snippets = SnippetGenerator::create(&searcher, &*q, f.body)?;
+        snippets.set_max_num_chars(220);
+        let get = |doc: &TantivyDocument, field: Field| {
+            doc.get_first(field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        // rerank com HostRank, depois pagina
+        let mut scored: Vec<(f32, f32, f32, tantivy::DocAddress, String)> =
+            Vec::with_capacity(top.len());
+        for (bm25, addr) in top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let host = get(&doc, f.host);
+            let (norm, boost) = self.ranks.boost(&host);
+            scored.push((bm25 * boost, bm25, norm, addr, host));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        for (score, bm25, host_rank, addr, host) in scored.into_iter().skip(offset).take(limit) {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let snippet = snippets.snippet_from_doc(&doc);
+            let snippet = if snippet.is_empty() {
+                html_escape(
+                    &get(&doc, f.description)
+                        .chars()
+                        .take(220)
+                        .collect::<String>(),
+                )
+            } else {
+                snippet.to_html()
+            };
+            res.hits.push(Hit {
+                url: get(&doc, f.url),
+                host,
+                title: get(&doc, f.title),
+                snippet,
+                score,
+                bm25,
+                host_rank,
+            });
+        }
+        res.took_ms = started.elapsed().as_millis() as u64;
+        Ok(res)
+    }
+}
+
+pub fn html_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
 }
 
 #[cfg(test)]
@@ -197,9 +301,18 @@ mod tests {
 
         // "vinho" (singular) acha "vinhos"; sem acento acha com acento.
         // Obs: o stemmer Snowball não junta "-ção" com "-ções".
+        let svc =
+            SearchService::open(dir.path(), HostRanks::load(dir.path().join("x.tsv"))).unwrap();
         for q in ["vinho tinto", "selecao", "refeicoes", "rotulo"] {
-            let (_, hits) = search(dir.path(), q, 5).unwrap();
-            assert_eq!(hits.len(), 1, "query {q}");
+            let r = svc.search(q, 0, 5).unwrap();
+            assert_eq!(r.hits.len(), 1, "query {q}");
         }
+        let r = svc.search("melhores vinhos", 0, 5).unwrap();
+        assert!(
+            r.hits[0].snippet.contains("<b>"),
+            "snippet {}",
+            r.hits[0].snippet
+        );
+        assert_eq!(svc.search("vinho inexistentexyz", 0, 5).unwrap().total, 0);
     }
 }

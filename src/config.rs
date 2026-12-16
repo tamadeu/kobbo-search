@@ -33,6 +33,20 @@ pub enum Command {
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
     },
+    /// Sobe só a API/página de busca (lendo o índice em DATA_DIR)
+    Serve {
+        #[command(flatten)]
+        storage: StorageConfig,
+        #[arg(long, env = "HTTP_ADDR", default_value = "0.0.0.0:8080")]
+        addr: String,
+    },
+    /// Calcula o PageRank por host a partir da tabela `links` do ClickHouse
+    Rank {
+        #[command(flatten)]
+        storage: StorageConfig,
+        #[command(flatten)]
+        clickhouse: ClickHouseConfig,
+    },
     /// Mostra contadores do estado do crawler
     Stats {
         #[command(flatten)]
@@ -52,7 +66,11 @@ impl StorageConfig {
         self.data_dir.join("rocksdb")
     }
     pub fn index_path(&self) -> PathBuf {
-        self.data_dir.join("index")
+        // v2: corpo armazenado para snippets
+        self.data_dir.join("index-v2")
+    }
+    pub fn hostrank_path(&self) -> PathBuf {
+        self.data_dir.join("hostrank.tsv")
     }
     pub fn warc_path(&self) -> PathBuf {
         self.data_dir.join("warc")
@@ -110,6 +128,30 @@ pub struct CrawlConfig {
     /// Commit do índice Tantivy a cada N segundos
     #[arg(long, env = "INDEX_COMMIT_SECS", default_value_t = 30)]
     pub index_commit_secs: u64,
+
+    /// Se definido, sobe a API/página de busca no mesmo processo, ex: 0.0.0.0:8080
+    #[arg(long, env = "HTTP_ADDR")]
+    pub http_addr: Option<String>,
+
+    /// Recalcula o PageRank por host a cada N segundos (requer ClickHouse; 0 = desliga)
+    #[arg(long, env = "RANK_EVERY_SECS", default_value_t = 6 * 3600)]
+    pub rank_every_secs: u64,
+
+    /// Intervalo inicial de recrawl de uma página (dias; 0 = sem recrawl)
+    #[arg(long, env = "RECRAWL_DAYS", default_value_t = 7.0)]
+    pub recrawl_days: f64,
+    #[arg(long, env = "RECRAWL_MIN_DAYS", default_value_t = 1.0)]
+    pub recrawl_min_days: f64,
+    #[arg(long, env = "RECRAWL_MAX_DAYS", default_value_t = 60.0)]
+    pub recrawl_max_days: f64,
+
+    /// Ler sitemaps declarados no robots.txt
+    #[arg(long, env = "FOLLOW_SITEMAPS", default_value_t = true, action = clap::ArgAction::Set)]
+    pub follow_sitemaps: bool,
+
+    /// Máximo de URLs aceitas dos sitemaps de um host
+    #[arg(long, env = "SITEMAP_MAX_URLS", default_value_t = 50_000)]
+    pub sitemap_max_urls: usize,
 
     /// Para depois de N páginas (0 = sem limite)
     #[arg(long, env = "MAX_PAGES", default_value_t = 0)]
