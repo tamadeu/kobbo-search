@@ -6,7 +6,8 @@ DATA="${DATA_DIR:-/data}"
 echo "kobbo-search: iniciando ($*) uid=$(id -u) data=$DATA"
 if [ "$(id -u)" = "0" ]; then
     mkdir -p "$DATA"
-    if [ "$(stat -c %u "$DATA")" != "10001" ]; then
+    # qualquer arquivo/pasta que não seja do kobbo (ex: criado como root antes)
+    if [ -n "$(find "$DATA" ! -user 10001 -print -quit)" ]; then
         echo "kobbo-search: ajustando dono de $DATA para kobbo"
         chown -R 10001:10001 "$DATA"
     fi

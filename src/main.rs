@@ -26,6 +26,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info,html5ever=off,selectors=off".into()),
         )
         .with_target(false)
+        // sem códigos de cor quando a saída não é um terminal (logs do Docker)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
     let cli = Cli::parse();
