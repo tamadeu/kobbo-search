@@ -23,8 +23,18 @@ use config::{Cli, Command};
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,html5ever=off,selectors=off".into()),
+            // html5ever/selectors avisam de HTML malformado o tempo todo ("foster
+            // parenting not implemented"); ficam calados mesmo com RUST_LOG definido.
+            {
+                let base = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+                let mut f = base.clone();
+                for quiet in ["html5ever", "selectors"] {
+                    if !base.contains(quiet) {
+                        f.push_str(&format!(",{quiet}=off"));
+                    }
+                }
+                tracing_subscriber::EnvFilter::new(f)
+            },
         )
         .with_target(false)
         // sem códigos de cor quando a saída não é um terminal (logs do Docker)

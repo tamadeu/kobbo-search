@@ -2,9 +2,27 @@
 //! (HTTP + JSONEachRow, em lotes). Opcional: sem CLICKHOUSE_URL nada é enviado.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{error, warn};
+
+static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// "erro: causa: causa raiz" — o Display do reqwest esconde o motivo real.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let msg = c.to_string();
+        if !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        cur = c.source();
+    }
+    out
+}
 
 use crate::config::ClickHouseConfig;
 
@@ -141,7 +159,20 @@ async fn flush<T: Serialize>(
             let text = r.text().await.unwrap_or_default();
             error!(table, %status, "ClickHouse recusou o lote: {}", text.chars().take(300).collect::<String>());
         }
-        Err(e) => warn!(table, "ClickHouse indisponível: {e}"),
+        Err(e) => {
+            // no máximo um aviso por minuto, com a causa real (DNS, conexão recusada…)
+            let now = crate::store::now_ms();
+            let last = LAST_WARN_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 60_000 {
+                LAST_WARN_MS.store(now, Ordering::Relaxed);
+                warn!(
+                    table,
+                    url,
+                    "ClickHouse indisponível (lotes descartados): {}",
+                    error_chain(&e)
+                );
+            }
+        }
     }
     rows.clear();
 }
