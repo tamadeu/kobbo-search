@@ -38,6 +38,8 @@ impl Embedder {
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)
                 .context("lendo config.json do modelo")?;
         let dims = config.hidden_size;
+        // nunca passar do número de posições que o modelo conhece
+        let max_tokens = max_tokens.min(config.max_position_embeddings).max(8);
 
         let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("tokenizer.json: {e}"))?;
@@ -209,7 +211,10 @@ save_file(t, "{d}/model.safetensors")
     fn embeds_are_normalized_and_deterministic() {
         let dir = tempfile::tempdir().unwrap();
         tiny_model(dir.path());
-        let e = Embedder::load(dir.path(), 32).unwrap();
+        // pede mais tokens do que o modelo suporta (64): deve limitar sozinho
+        let e = Embedder::load(dir.path(), 512).unwrap();
+        let long = "vinho tinto ".repeat(200);
+        assert_eq!(e.embed(&[long]).unwrap()[0].len(), e.dims);
         let v = e
             .embed(&[
                 "vinho tinto".into(),

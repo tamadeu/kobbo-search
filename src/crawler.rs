@@ -619,6 +619,10 @@ impl Crawler {
         if self.ch.enabled() {
             let me = self.clone();
             tokio::spawn(async move {
+                match me.ch.ensure_schema().await {
+                    Ok(()) => info!("tabelas do ClickHouse conferidas"),
+                    Err(e) => warn!("schema do ClickHouse: {e:#}"),
+                }
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 loop {
                     match me.signals.refresh(&me.ch).await {

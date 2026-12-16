@@ -6,8 +6,12 @@ Search engine da Kobbo: crawler próprio + índice de busca, em Rust.
 sementes + sitemaps
    → fronteira (RocksDB) → politeness por host → robots.txt → fetch
    → WARC (.warc.gz → RustFS/S3) → parse → simhash (dedupe) → índice (Tantivy/BM25)
+   → embeddings locais (e5) → índice vetorial HNSW
    → logs e grafo de links (ClickHouse) → HostRank → reranking da busca
    → recrawl agendado conforme a página muda
+
+busca: operadores → BM25 tolerante (prefixo/erros) + semântica → fusão RRF
+       → HostRank × cliques → snippets → "você quis dizer" → resposta com IA
 ```
 
 ## Componentes
@@ -36,19 +40,68 @@ kobbo-search stats                         # contadores do RocksDB e da fronteir
 
 Todas as opções podem vir de variáveis de ambiente. Veja [`.env.example`](.env.example) ou `kobbo-search crawl --help`.
 
+## Busca
+
+- **Híbrida**: BM25 (Tantivy) e semântica (embeddings) são combinadas por *Reciprocal Rank
+  Fusion*; depois entram HostRank e cliques. Uma página pode aparecer só pela semântica
+  ("carro elétrico barato" acha "veículo EV de baixo custo").
+- **Tolerante**: cada palavra também casa com variações próximas: prefixo na última palavra
+  ("sunnylab" → "sunnylabs") e erro de digitação (1 letra a partir de 5 letras, 2 a partir
+  de 9). O termo exato sempre pontua mais.
+- **Operadores**: `"frase exata"`, `-excluir`, `OR`, `site:dominio.com.br` (com subdomínios),
+  `lang:pt` / `idioma:en`.
+- **Você quis dizer**: vocabulário das próprias páginas (`$DATA_DIR/vocab.tsv`). Sem
+  resultado, busca automaticamente pela grafia corrigida.
+- **Autocomplete**: buscas populares (ClickHouse) + a última palavra completada pelo
+  vocabulário.
+
+### Busca semântica
+
+Modelo `intfloat/multilingual-e5-small` (384 dimensões, bom em português) rodando dentro do
+próprio binário, em CPU, via [Candle](https://github.com/huggingface/candle). Na primeira
+execução os arquivos (~470 MB) são baixados do Hugging Face para `$DATA_DIR/models/`; para
+não baixar, coloque `config.json`, `tokenizer.json` e `model.safetensors` lá.
+
+Toda página indexada entra numa fila persistente (RocksDB) e um worker gera os vetores em
+lote, sem atrasar o crawl. Os vetores ficam num índice HNSW (USearch, quantizado em i8,
+~400 B por página) em `$DATA_DIR/vectors/`. Na primeira vez, as páginas que já estavam no
+índice são processadas sozinhas; o admin tem um botão para refazer tudo.
+
+Em 2 núcleos, conte com algo como 5–20 páginas/s de embedding (depende do tamanho do texto;
+`EMBED_MAX_TOKENS` controla). RAM: ~600 MB para o modelo.
+
+### Resposta com IA
+
+Com `LLM_API_URL` (qualquer API compatível com a da OpenAI: OpenAI, OpenRouter, Groq,
+Ollama, vLLM…), a página de resultados mostra uma resposta curta com citações [n] para as 5
+melhores páginas, em streaming. Gera sozinha em buscas que parecem pergunta ("como…",
+"qual…", 5+ palavras, "?"); nas outras aparece um botão. Cache de 6h por busca,
+`LLM_RATE_PER_HOUR` por IP e `LLM_MAX_CONCURRENT` gerações simultâneas.
+
+### Buscas e cliques
+
+Cada busca vai para `search_log` e cada clique (via `sendBeacon`, sem redirecionar o link)
+para `click_log` no ClickHouse, sem IP nem identificação. A cada hora o crawler recalcula as
+buscas populares (autocomplete) e os cliques por URL e por (busca, URL), que reforçam o
+ranking. Relatórios em **/admin/searches**. As tabelas são criadas sozinhas ao iniciar.
+
 ## API de busca
 
 Com `HTTP_ADDR=0.0.0.0:8080` o próprio container do crawler serve a busca (o índice é
 recarregado sozinho a cada commit). Aponte um domínio para a porta 8080 no Dokploy.
 
 - `GET /` página de busca e resultados (HTML do servidor, sem JS, modo escuro automático)
-- `GET /api/search?q=vinho+tinto&page=1&limit=10` JSON com `total`, `took_ms` e `hits[]`
-  (`url`, `host`, `title`, `snippet` em HTML com `<b>`, `score`, `bm25`, `host_rank`)
+- `GET /api/search?q=vinho+tinto&page=1&limit=10` JSON com `total`, `took_ms`, `semantic`,
+  `did_you_mean`, `corrected_from` e `hits[]` (`url`, `host`, `title`, `snippet` em HTML com
+  `<b>`, `score`, `bm25`, `semantic`, `host_rank`, `click_boost`)
+- `GET /api/suggest?q=vinho+t` lista de sugestões
+- `POST /api/click` `{"q","url","pos"}` registra clique
+- `GET /api/answer?q=` resposta com IA em Server-Sent Events (`sources`, `delta`, `done`, `error`)
 - `GET /healthz`
 
-Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obrigatórios; os 200
-melhores são reordenados por `bm25 × (1 + 0,3 × ln(1 + hostrank))`, onde hostrank é o
-PageRank do host normalizado (média 1).
+Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obrigatórios (200
+candidatos) + até 100 vizinhos semânticos acima de `SEMANTIC_MIN_SIM`, fundidos por RRF e
+multiplicados por `1 + 0,3 × ln(1 + hostrank)` e pelo reforço de cliques.
 
 ## Área admin
 
@@ -64,7 +117,11 @@ Use uma senha longa: o login fica no mesmo domínio público da busca.
 - **Hosts**: bloquear um domínio (e subdomínios). O crawler para de visitar e as páginas saem do
   índice na hora. Dá para liberar depois
 - **Atividade**: últimas 300 URLs buscadas, com filtro de erros
-- **Busca de depuração**: resultados com score, BM25 e HostRank lado a lado
+- **Busca semântica**: status do modelo, vetores, fila de embeddings e vocabulário no painel;
+  botão "Gerar embeddings de tudo"
+- **Buscas** (com ClickHouse): totais, mais buscadas com CTR, buscas sem resultado, cliques
+  por posição e últimas buscas, em 1/7/30/90 dias
+- **Depurar**: resultados com score, BM25, similaridade semântica, HostRank e cliques
 
 Os controles do crawler só existem quando a API roda dentro do `crawl` (`HTTP_ADDR`). No
 comando `serve` ficam o total do índice e a busca de depuração.
@@ -110,7 +167,7 @@ Compilar exige `clang`/`libclang` e `cmake` (por causa do RocksDB).
 
 ## Próximos passos
 
-- Sugestões de busca (autocomplete) a partir dos títulos e das buscas mais feitas
-- Registrar as buscas e cliques no ClickHouse e usar CTR no ranking
-- Renderização de páginas que só existem com JavaScript (fila separada com navegador headless)
-- Separar crawler e API em serviços diferentes quando o volume crescer (índice replicado)
+- Sinônimos editáveis no admin (alimentados pelas buscas sem resultado)
+- Renderização de páginas que só existem com JavaScript (fila com navegador headless)
+- Busca de imagens e notícias (verticais)
+- Separar crawler e API quando o volume crescer (índice replicado)

@@ -119,8 +119,35 @@ impl ClickHouse {
             .unwrap_or_default()
     }
 
+    /// Cria banco e tabelas se não existirem (sql/clickhouse.sql embutido no binário).
+    pub async fn ensure_schema(&self) -> anyhow::Result<()> {
+        let Some((http, cfg, url)) = &self.reader else {
+            return Ok(());
+        };
+        for stmt in schema_statements(&cfg.clickhouse_database) {
+            let resp = http
+                .post(url)
+                .header("X-ClickHouse-User", &cfg.clickhouse_user)
+                .header("X-ClickHouse-Key", &cfg.clickhouse_password)
+                .body(stmt)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("ClickHouse: {}", error_chain(&e)))?;
+            if !resp.status().is_success() {
+                let t = resp.text().await.unwrap_or_default();
+                anyhow::bail!(
+                    "criando schema: {}",
+                    t.chars().take(300).collect::<String>()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Executa um SELECT e devolve as linhas (formato TabSeparated).
-    pub async fn query_tsv(&self, sql: &str) -> anyhow::Result<Vec<Vec<String>>> {
+    pub async fn query_tsv(&self, sql: impl Into<String>) -> anyhow::Result<Vec<Vec<String>>> {
+        let sql: String = sql.into();
         let Some((http, cfg, url)) = &self.reader else {
             anyhow::bail!("ClickHouse não configurado")
         };
@@ -256,6 +283,40 @@ async fn flush<T: Serialize>(
         }
     }
     rows.clear();
+}
+
+/// Comandos do sql/clickhouse.sql (sem comentários), com o banco configurado.
+pub fn schema_statements(db: &str) -> Vec<String> {
+    include_str!("../sql/clickhouse.sql")
+        .replace("kobbo_search", db)
+        .split(';')
+        .map(|stmt| {
+            stmt.lines()
+                .filter(|l| !l.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn schema_has_all_tables() {
+        let s = super::schema_statements("meu_db");
+        assert_eq!(s.len(), 5, "{s:#?}");
+        assert!(s[0].contains("CREATE DATABASE IF NOT EXISTS meu_db"));
+        for t in ["crawl_log", "links", "search_log", "click_log"] {
+            assert!(s.iter().any(|x| x.contains(&format!("meu_db.{t}"))), "{t}");
+        }
+        assert!(!s.iter().any(|x| x.contains("kobbo_search")));
+    }
+
+    #[test]
+    fn tsv_unescape() {
+        assert_eq!(super::unescape_tsv("a\\tb\\\\c"), "a\tb\\c");
+    }
 }
 
 fn unescape_tsv(s: &str) -> String {

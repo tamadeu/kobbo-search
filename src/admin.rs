@@ -122,6 +122,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/activity", get(activity))
         .route("/admin/hosts", get(hosts))
         .route("/admin/search", get(search_debug))
+        .route("/admin/searches", get(searches))
         .route("/admin/action", post(action))
 }
 
@@ -297,6 +298,11 @@ async fn dashboard(
     } else {
         r#"<button class="btn" disabled title="Requer ClickHouse">Recalcular HostRank</button>"#
     };
+    let reembed_btn = if s["semantic_status"].as_str() == Some("pronta") {
+        r#"<button class="btn" name="op" value="reembed" title="Coloca todas as páginas do índice na fila de embeddings">Gerar embeddings de tudo</button>"#
+    } else {
+        ""
+    };
     let cfg = c.config_view();
     let recent_rows = recent_table(&c.recent(8, false));
 
@@ -306,6 +312,10 @@ async fn dashboard(
 <div class="grid">
   {k_pages}{k_rate}{k_indexed}{k_docs}{k_errors}{k_flight}{k_front}{k_ready}{k_warc}
 </div>
+<h3 class="sec">Busca semântica e sugestões</h3>
+<div class="grid">
+  {k_sem}{k_vec}{k_queue}{k_vocab}
+</div>
 
 <div class="card">
   <h3>Controles</h3>
@@ -313,6 +323,7 @@ async fn dashboard(
     {toggle}
     {rank_btn}
     <button class="btn" name="op" value="commit">Commit do índice</button>
+    {reembed_btn}
   </form>
 </div>
 
@@ -370,6 +381,8 @@ async function tick() {{
     if (s.frontier_total != null) {{ set('st-front', fmt(s.frontier_total)); set('st-ready', fmt(s.frontier_ready)); }}
     set('st-rate', (s.pages_per_sec||0).toFixed(1)); set('st-warc', s.warc_pending_files + ' arq.');
     set('st-uptime', dur(s.uptime_secs));
+    set('st-sem', s.semantic_status || '—'); set('st-vec', fmt(s.vectors)); set('st-queue', fmt(s.embed_queue));
+    set('st-vocab', fmt(s.vocab_words));
   }} catch (e) {{}}
 }}
 setInterval(tick, 5000);
@@ -413,6 +426,30 @@ setInterval(tick, 5000);
             "st-ready",
             &num("frontier_ready"),
             "o resto está agendado"
+        ),
+        k_sem = kpi(
+            "Semântica",
+            "st-sem",
+            s["semantic_status"].as_str().unwrap_or("—"),
+            "modelo multilingual-e5-small"
+        ),
+        k_vec = kpi(
+            "Vetores",
+            "st-vec",
+            &num("vectors"),
+            "páginas com embedding"
+        ),
+        k_queue = kpi(
+            "Fila de embeddings",
+            "st-queue",
+            &num("embed_queue"),
+            &format!("{} gerados nesta execução", num("embedded"))
+        ),
+        k_vocab = kpi(
+            "Vocabulário",
+            "st-vocab",
+            &num("vocab_words"),
+            "palavras para autocomplete e correção"
         ),
         k_warc = kpi(
             "WARC pendentes",
@@ -668,6 +705,193 @@ async fn search_debug(
     Html(page("Busca", true, &out)).into_response()
 }
 
+#[derive(Deserialize)]
+struct DaysQ {
+    #[serde(default)]
+    dias: Option<u32>,
+}
+
+async fn searches(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(dq): Query<DaysQ>,
+) -> Response {
+    require!(st, headers);
+    if !st.ch.enabled() {
+        return Html(page(
+            "Buscas",
+            true,
+            r#"<div class="card"><h2>Buscas</h2><p>Os relatórios de buscas e cliques precisam do ClickHouse (<code>CLICKHOUSE_URL</code>).</p></div>"#,
+        ))
+        .into_response();
+    }
+    let days = dq.dias.unwrap_or(7).clamp(1, 365);
+    let db = st.ch.database();
+    let w = format!("ts > now() - INTERVAL {days} DAY");
+    let ch = &st.ch;
+    let (totals, top, zero, pos, recent) = tokio::join!(
+        ch.query_tsv(format!(
+            "SELECT count(), uniqExact(norm), countIf(results = 0), countIf(semantic = 1), \
+             (SELECT count() FROM {db}.click_log WHERE {w}) FROM {db}.search_log WHERE {w} AND page = 1"
+        )),
+        ch.query_tsv(format!(
+            "SELECT s.norm, s.c, s.r, ifNull(k.clicks, 0) FROM \
+             (SELECT norm, count() c, round(avg(results)) r FROM {db}.search_log WHERE {w} AND page = 1 GROUP BY norm) s \
+             LEFT JOIN (SELECT norm, count() clicks FROM {db}.click_log WHERE {w} GROUP BY norm) k ON s.norm = k.norm \
+             ORDER BY s.c DESC LIMIT 30"
+        )),
+        ch.query_tsv(format!(
+            "SELECT norm, count() c FROM {db}.search_log WHERE {w} AND page = 1 AND results = 0 \
+             GROUP BY norm ORDER BY c DESC LIMIT 30"
+        )),
+        ch.query_tsv(format!(
+            "SELECT position, count() FROM {db}.click_log WHERE {w} AND position BETWEEN 1 AND 10 \
+             GROUP BY position ORDER BY position"
+        )),
+        ch.query_tsv(format!(
+            "SELECT formatDateTime(ts, '%d/%m %H:%i', 'America/Sao_Paulo'), query, results, took_ms \
+             FROM {db}.search_log WHERE page = 1 ORDER BY ts DESC LIMIT 25"
+        )),
+    );
+    let err = [&totals, &top, &zero, &pos, &recent]
+        .iter()
+        .find_map(|r| r.as_ref().err().map(|e| format!("{e:#}")));
+    if let Some(e) = err {
+        return Html(page(
+            "Buscas",
+            true,
+            &format!(
+                r#"<div class="card"><h2>Buscas</h2><p class="flash err">{}</p></div>"#,
+                html_escape(&e)
+            ),
+        ))
+        .into_response();
+    }
+    let (totals, top, zero, pos, recent) = (
+        totals.unwrap(),
+        top.unwrap(),
+        zero.unwrap(),
+        pos.unwrap(),
+        recent.unwrap(),
+    );
+    let n =
+        |row: &Vec<String>, i: usize| row.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let t = totals.first().cloned().unwrap_or_default();
+    let (total, uniq, zeros, sem, clicks) = (n(&t, 0), n(&t, 1), n(&t, 2), n(&t, 3), n(&t, 4));
+    let pct = |a: u64| {
+        if total == 0 {
+            "—".to_owned()
+        } else {
+            format!("{:.1}%", a as f64 * 100.0 / total as f64)
+        }
+    };
+
+    let tabs: String = [1, 7, 30, 90]
+        .iter()
+        .map(|d| {
+            if *d == days {
+                format!("<b>{d}d</b>")
+            } else {
+                format!(r#"<a href="/admin/searches?dias={d}">{d}d</a>"#)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let link = |q: &str| {
+        format!(
+            r#"<a href="/admin/search?q={}">{}</a>"#,
+            enc(q),
+            html_escape(q)
+        )
+    };
+    let mut top_rows = String::new();
+    for r in &top {
+        let (c, clk) = (n(r, 1), n(r, 3));
+        top_rows.push_str(&format!(
+            r#"<tr><td>{}</td><td class="right">{}</td><td class="right">{}</td><td class="right">{}</td></tr>"#,
+            link(r.first().map(String::as_str).unwrap_or("")),
+            fmt_int(c),
+            fmt_int(n(r, 2)),
+            if c == 0 { "—".into() } else { format!("{:.0}%", clk as f64 * 100.0 / c as f64) }
+        ));
+    }
+    let mut zero_rows = String::new();
+    for r in &zero {
+        zero_rows.push_str(&format!(
+            r#"<tr><td>{}</td><td class="right">{}</td></tr>"#,
+            link(r.first().map(String::as_str).unwrap_or("")),
+            fmt_int(n(r, 1))
+        ));
+    }
+    let max_pos = pos.iter().map(|r| n(r, 1)).max().unwrap_or(1).max(1);
+    let mut pos_rows = String::new();
+    for r in &pos {
+        let v = n(r, 1);
+        pos_rows.push_str(&format!(
+            r#"<div class="bar"><span>{}º</span><i style="width:{}%"></i><em>{}</em></div>"#,
+            n(r, 0),
+            v * 100 / max_pos,
+            fmt_int(v)
+        ));
+    }
+    let mut recent_rows = String::new();
+    for r in &recent {
+        recent_rows.push_str(&format!(
+            r#"<tr><td class="muted nowrap">{}</td><td>{}</td><td class="right">{}</td><td class="right muted">{} ms</td></tr>"#,
+            html_escape(r.first().map(String::as_str).unwrap_or("")),
+            link(r.get(1).map(String::as_str).unwrap_or("")),
+            fmt_int(n(r, 2)),
+            n(r, 3)
+        ));
+    }
+    let empty = |s: &str| {
+        if s.is_empty() {
+            r#"<p class="muted">Nada no período.</p>"#.to_owned()
+        } else {
+            String::new()
+        }
+    };
+    let body = format!(
+        r#"<div class="row between"><h2>Buscas</h2><span>{tabs}</span></div>
+<div class="grid">
+  {k1}{k2}{k3}{k4}{k5}
+</div>
+<div class="cols">
+  <div class="card"><h3>Mais buscadas</h3>{e1}<div class="scroll"><table><thead><tr><th>Busca</th><th class="right">vezes</th><th class="right">resultados</th><th class="right">CTR</th></tr></thead><tbody>{top_rows}</tbody></table></div></div>
+  <div class="card"><h3>Sem resultado</h3><p class="muted small">Boas candidatas a sementes ou sinônimos.</p>{e2}<table><tbody>{zero_rows}</tbody></table></div>
+</div>
+<div class="cols">
+  <div class="card"><h3>Cliques por posição</h3>{e3}<div class="bars">{pos_rows}</div></div>
+  <div class="card"><h3>Últimas buscas</h3>{e4}<div class="scroll"><table><tbody>{recent_rows}</tbody></table></div></div>
+</div>"#,
+        k1 = kpi("Buscas", "s1", &fmt_int(total), "primeira página"),
+        k2 = kpi("Buscas distintas", "s2", &fmt_int(uniq), ""),
+        k3 = kpi(
+            "Sem resultado",
+            "s3",
+            &pct(zeros),
+            &format!("{} buscas", fmt_int(zeros))
+        ),
+        k4 = kpi(
+            "Cliques",
+            "s4",
+            &fmt_int(clicks),
+            &format!("CTR geral {}", pct(clicks.min(total)))
+        ),
+        k5 = kpi(
+            "Com semântica",
+            "s5",
+            &pct(sem),
+            "buscas em que a semântica participou"
+        ),
+        e1 = empty(&top_rows),
+        e2 = empty(&zero_rows),
+        e3 = empty(&pos_rows),
+        e4 = empty(&recent_rows),
+    );
+    Html(page("Buscas", true, &body)).into_response()
+}
+
 // ---------------- HTML ----------------
 
 fn recent_table(items: &[RecentFetch]) -> String {
@@ -732,7 +956,7 @@ fn page(title: &str, nav: bool, body: &str) -> String {
     let nav_html = if nav {
         r#"<header class="nav">
   <a href="/admin" class="logo">kobbo<span>admin</span></a>
-  <nav><a href="/admin">Painel</a><a href="/admin/activity">Atividade</a><a href="/admin/hosts">Hosts</a><a href="/admin/search">Busca</a><a href="/" target="_blank">Site</a></nav>
+  <nav><a href="/admin">Painel</a><a href="/admin/activity">Atividade</a><a href="/admin/hosts">Hosts</a><a href="/admin/searches">Buscas</a><a href="/admin/search">Depurar</a><a href="/" target="_blank">Site</a></nav>
   <form method="post" action="/admin/logout"><button class="btn small">Sair</button></form>
 </header>"#
     } else {
@@ -769,9 +993,13 @@ input,textarea{{width:100%;font:inherit;color:var(--fg);background:var(--bg);bor
 .muted{{color:var(--muted)}}.small{{font-size:13px}}.right{{text-align:right}}.nowrap{{white-space:nowrap}}
 .scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}}
 th{{font-size:12px;color:var(--muted);font-weight:600}}td.url{{word-break:break-all}}td.url a{{text-decoration:none}}
+h3.sec{{margin:4px 0 10px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}}
+.kpi .value{{word-break:break-word}}
 .kv{{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0}}.kv dt{{color:var(--muted)}}.kv dd{{margin:0;word-break:break-word}}
 .login{{max-width:360px;margin:12vh auto}}.login .logo{{display:block;font-size:28px;margin-bottom:16px}}
 code{{font-size:13px}}
+.bars{{display:flex;flex-direction:column;gap:6px}}.bar{{display:grid;grid-template-columns:34px 1fr 60px;gap:8px;align-items:center;font-size:13px}}
+.bar i{{display:block;height:12px;border-radius:6px;background:var(--accent);min-width:2px}}.bar em{{font-style:normal;color:var(--muted);text-align:right}}
 @media (max-width:640px){{
   .act thead{{display:none}}
   .act tr{{display:grid;grid-template-columns:auto auto 1fr auto;grid-template-areas:"t s r ms" "u u u u";gap:4px 8px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}}

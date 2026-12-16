@@ -1,6 +1,6 @@
 # ---- build ----
 FROM rust:1-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev cmake \
+RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev cmake g++ \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
@@ -13,7 +13,7 @@ RUN touch src/main.rs && cargo build --release
 
 # ---- runtime ----
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini gosu \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini gosu libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m kobbo && mkdir -p /data && chown kobbo /data \
     && gosu nobody true

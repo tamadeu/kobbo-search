@@ -16,7 +16,8 @@ use crate::vocab::{Vocab, fold};
 use tantivy::DocAddress;
 use tantivy::collector::{Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, Occur, Query, QueryParser, RegexQuery, TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, QueryParser, RegexQuery,
+    TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
@@ -347,8 +348,15 @@ impl SearchService {
         }
 
         // ---- BM25 ----
-        let text_q: Option<Box<dyn Query>> =
-            (!parsed.text.is_empty()).then(|| qp.parse_query_lenient(&parsed.text).0);
+        // Com OR usa o parser do Tantivy; sem OR monta a consulta palavra por palavra,
+        // aceitando também variações próximas (prefixo e erros de digitação).
+        let text_q: Option<Box<dyn Query>> = if parsed.text.is_empty() {
+            None
+        } else if parsed.text.split(' ').any(|t| t == "OR") {
+            Some(qp.parse_query_lenient(&parsed.text).0)
+        } else {
+            Some(self.tolerant_query(parsed, &qp))
+        };
         let mut bm25_clauses: Vec<(Occur, Box<dyn Query>)> =
             filters.iter().map(|(o, q)| (*o, q.box_clone())).collect();
         bm25_clauses.push((
@@ -505,6 +513,81 @@ impl SearchService {
         Ok(res)
     }
 
+    /// Cada palavra precisa aparecer, valendo também:
+    /// - prefixo, na última palavra ("sunnylab" → "sunnylabs", "vinh" → "vinhos")
+    /// - erro de digitação: 1 letra a partir de 5 letras, 2 a partir de 9
+    /// O termo exato pontua pelo BM25; as variações somam um peso pequeno e constante,
+    /// então páginas com a palavra exata continuam na frente.
+    fn tolerant_query(&self, parsed: &ParsedQuery, qp: &QueryParser) -> Box<dyn Query> {
+        let f = self.fields;
+        let Some(mut analyzer) = self.index.tokenizers().get(TOKENIZER) else {
+            return qp.parse_query_lenient(&parsed.text).0;
+        };
+        let fields = [(f.title, 3.0f32), (f.description, 1.5), (f.body, 1.0)];
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
+        let last = parsed.words.len().saturating_sub(1);
+        for (wi, word) in parsed.words.iter().enumerate() {
+            let mut toks = vec![];
+            let mut ts = analyzer.token_stream(word);
+            while ts.advance() {
+                toks.push(ts.token().text.clone());
+            }
+            for tok in toks {
+                let n = tok.chars().count();
+                let mut alts: Vec<(Occur, Box<dyn Query>)> = vec![];
+                for (field, boost) in fields {
+                    let term = Term::from_field_text(field, &tok);
+                    alts.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                term.clone(),
+                                IndexRecordOption::WithFreqsAndPositions,
+                            )),
+                            boost,
+                        )),
+                    ));
+                    if wi == last && n >= 4 {
+                        alts.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                Box::new(FuzzyTermQuery::new_prefix(term.clone(), 0, false)),
+                                0.4 * boost,
+                            )),
+                        ));
+                    }
+                    if n >= 5 {
+                        let d = if n >= 9 { 2 } else { 1 };
+                        alts.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                Box::new(FuzzyTermQuery::new(term, d, true)),
+                                0.3 * boost,
+                            )),
+                        ));
+                    }
+                }
+                clauses.push((Occur::Must, Box::new(BooleanQuery::new(alts))));
+            }
+        }
+        for p in &parsed.phrases {
+            clauses.push((Occur::Must, qp.parse_query_lenient(&format!("\"{p}\"")).0));
+        }
+        for x in &parsed.excluded {
+            let q = if x.contains(' ') {
+                format!("\"{x}\"")
+            } else {
+                x.clone()
+            };
+            clauses.push((Occur::MustNot, qp.parse_query_lenient(&q).0));
+        }
+        if clauses.iter().all(|(o, _)| *o == Occur::MustNot) {
+            // só exclusões: parte de todos os documentos
+            clauses.push((Occur::Must, Box::new(AllQuery)));
+        }
+        Box::new(BooleanQuery::new(clauses))
+    }
+
     /// Título e texto das URLs (para montar o contexto da resposta com IA).
     pub fn documents(
         &self,
@@ -627,5 +710,81 @@ mod tests {
             r.hits[0].snippet
         );
         assert_eq!(svc.search("vinho inexistentexyz", 0, 5).unwrap().total, 0);
+    }
+
+    #[test]
+    fn tolerant_to_prefix_and_typos() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::open(dir.path()).unwrap();
+        for (url, title, body) in [
+            (
+                "https://sunnylabs.com.br/",
+                "Sunnylabs — Instruments for numerical thinking",
+                "Sun language and studio",
+            ),
+            (
+                "https://outro.com.br/",
+                "Laboratório de ideias",
+                "Nada a ver com o outro",
+            ),
+            (
+                "https://vinhos.com.br/",
+                "Harmonização de vinhos",
+                "Guia completo de harmonização",
+            ),
+        ] {
+            ix.upsert(&IndexDoc {
+                url,
+                host: "",
+                title,
+                description: "",
+                body,
+                lang: "",
+                fetched_at: 0,
+            })
+            .unwrap();
+        }
+        ix.commit().unwrap();
+        drop(ix);
+        let svc = SearchService::open(
+            dir.path(),
+            HostRanks::load(dir.path().join("x.tsv")),
+            Arc::new(Vocab::load(dir.path().join("v.tsv"))),
+            Arc::new(Signals::default()),
+            Arc::new(OnceLock::new()),
+        )
+        .unwrap();
+        let first = |q: &str| {
+            svc.search(q, 0, 3)
+                .unwrap()
+                .hits
+                .first()
+                .map(|h| h.url.clone())
+        };
+        // prefixo (última palavra) e erros de digitação
+        assert_eq!(
+            first("sunnylab").as_deref(),
+            Some("https://sunnylabs.com.br/"),
+            "prefixo"
+        );
+        assert_eq!(
+            first("sunylabs").as_deref(),
+            Some("https://sunnylabs.com.br/"),
+            "1 letra a menos"
+        );
+        assert_eq!(
+            first("sunnylabz").as_deref(),
+            Some("https://sunnylabs.com.br/"),
+            "troca de letra"
+        );
+        assert_eq!(
+            first("harmonizacão vinho").as_deref(),
+            Some("https://vinhos.com.br/")
+        );
+        // exato continua na frente e palavras curtas não viram qualquer coisa
+        assert_eq!(svc.search("sunnylabs", 0, 3).unwrap().total, 1);
+        assert_eq!(svc.search("sol", 0, 3).unwrap().total, 0);
+        // exclusão continua valendo com a tolerância
+        assert_eq!(svc.search("sunnylab -numerical", 0, 3).unwrap().total, 0);
     }
 }
