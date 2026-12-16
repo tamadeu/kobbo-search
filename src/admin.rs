@@ -229,10 +229,12 @@ fn stats_json(st: &AppState) -> serde_json::Value {
     let docs = st.search.num_docs();
     match &st.crawler {
         Some(c) => {
-            let (total, ready) = c.frontier_counts();
             let mut v = serde_json::to_value(c.stats(docs)).unwrap_or_default();
-            v["frontier_total"] = total.into();
-            v["frontier_ready"] = ready.into();
+            if let Some((total, ready, age)) = c.frontier_counts() {
+                v["frontier_total"] = total.into();
+                v["frontier_ready"] = ready.into();
+                v["frontier_age_secs"] = age.into();
+            }
             v["mode"] = "crawl".into();
             v
         }
@@ -276,7 +278,10 @@ async fn dashboard(
     };
 
     let paused = s["paused"].as_bool().unwrap_or(false);
-    let num = |k: &str| fmt_int(s[k].as_u64().unwrap_or(0));
+    let num = |k: &str| match s[k].as_u64() {
+        Some(n) => fmt_int(n),
+        None => "calculando…".to_owned(),
+    };
     let status_badge = if paused {
         r#"<span class="badge warn" id="st-status">Pausado</span>"#
     } else {
@@ -362,7 +367,7 @@ async function tick() {{
     const set = (id, v) => {{ const e = document.getElementById(id); if (e) e.textContent = v; }};
     set('st-pages', fmt(s.pages)); set('st-indexed', fmt(s.indexed)); set('st-docs', fmt(s.index_docs));
     set('st-errors', fmt(s.errors)); set('st-flight', fmt(s.in_flight) + ' / ' + s.max_concurrency);
-    set('st-front', fmt(s.frontier_total)); set('st-ready', fmt(s.frontier_ready));
+    if (s.frontier_total != null) {{ set('st-front', fmt(s.frontier_total)); set('st-ready', fmt(s.frontier_ready)); }}
     set('st-rate', (s.pages_per_sec||0).toFixed(1)); set('st-warc', s.warc_pending_files + ' arq.');
     set('st-uptime', dur(s.uptime_secs));
   }} catch (e) {{}}

@@ -40,7 +40,8 @@ pub struct Crawler {
     started_at: String,
     recent: Mutex<VecDeque<RecentFetch>>,
     blocked: RwLock<HashSet<String>>,
-    frontier_cache: Mutex<Option<(Instant, (u64, u64))>>,
+    /// Contagem da fronteira calculada em segundo plano (total, prontas, quando)
+    frontier_cache: RwLock<Option<(u64, u64, Instant)>>,
     rank_running: AtomicBool,
 }
 
@@ -166,7 +167,7 @@ impl Crawler {
             started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_MAX)),
             blocked: RwLock::new(blocked),
-            frontier_cache: Mutex::new(None),
+            frontier_cache: RwLock::new(None),
             rank_running: AtomicBool::new(false),
         }))
     }
@@ -216,17 +217,43 @@ impl Crawler {
         }
     }
 
-    /// Fronteira (total, prontas). A contagem varre a CF, então fica em cache por 60s.
-    pub fn frontier_counts(&self) -> (u64, u64) {
-        let mut cache = self.frontier_cache.lock().unwrap();
-        if let Some((at, v)) = *cache {
-            if at.elapsed() < Duration::from_secs(60) {
-                return v;
+    /// Última contagem da fronteira: (total, prontas, idade em s). `None` até a
+    /// primeira varredura terminar. Nunca bloqueia: a contagem roda em segundo plano.
+    pub fn frontier_counts(&self) -> Option<(u64, u64, u64)> {
+        self.frontier_cache
+            .read()
+            .unwrap()
+            .map(|(t, r, at)| (t, r, at.elapsed().as_secs()))
+    }
+
+    /// Recalcula a contagem da fronteira a cada minuto, fora das requisições HTTP.
+    fn spawn_frontier_counter(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let me2 = me.clone();
+                let started = Instant::now();
+                let res = tokio::task::spawn_blocking(move || me2.store.frontier_counts()).await;
+                match res {
+                    Ok(Ok((total, ready))) => {
+                        *me.frontier_cache.write().unwrap() = Some((total, ready, Instant::now()));
+                        let took = started.elapsed();
+                        if took > Duration::from_secs(5) {
+                            info!(
+                                total,
+                                segundos = took.as_secs(),
+                                "contagem da fronteira demorou"
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => warn!("contando a fronteira: {e:#}"),
+                    Err(e) => warn!("contando a fronteira: {e}"),
+                }
+                // varreduras longas espaçam mais, para não competir com o crawl
+                let pause = Duration::from_secs(60).max(started.elapsed() * 5);
+                tokio::time::sleep(pause).await;
             }
-        }
-        let v = self.store.frontier_counts().unwrap_or((0, 0));
-        *cache = Some((Instant::now(), v));
-        v
+        });
     }
 
     pub fn recent(&self, limit: usize, errors_only: bool) -> Vec<RecentFetch> {
@@ -372,6 +399,8 @@ impl Crawler {
                 }
             });
         }
+
+        self.spawn_frontier_counter();
 
         // API/página de busca no mesmo processo
         if let Some(addr) = self.cfg.http_addr.clone().filter(|a| !a.is_empty()) {
