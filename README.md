@@ -218,6 +218,17 @@ Sem o secret, a imagem é publicada e o deploy fica manual (botão Deploy no Dok
 
 ## Deploy no Dokploy
 
+**Healthcheck:** a imagem tem `HEALTHCHECK` (`kobbo-search healthcheck`, que chama `/healthz`
+em `HTTP_ADDR`). O Swarm e o Traefik só mandam tráfego para o container novo quando ele
+responde. Ao parar, o processo grava o índice e sai em menos de 10 s (o tempo que o Swarm
+espera antes de matar); o último WARC é enviado na subida seguinte.
+
+**Desempenho:** a página de busca roda num runtime próprio, separado do crawler. O trabalho
+pesado de cada página roda fora das threads assíncronas, os embeddings rodam com prioridade
+baixa, e depois de reiniciar o crawler sobe a concorrência aos poucos (máximo em 2 minutos).
+Requisições acima de 2 s e travamentos acima de 1 s aparecem no log.
+
+
 1. **Application** apontando para este repositório, build por `Dockerfile`.
 2. **Volume**: monte um volume (ou bind mount) em **`/data`**. Sem isso, a fronteira e o índice somem a cada deploy.
 3. **Environment**: copie o `.env.example` e preencha:

@@ -28,8 +28,65 @@ use tracing::info;
 
 use config::{Cli, Command};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Núcleos disponíveis para o processo (respeita o limite de CPU do container).
+pub fn cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+}
+
+/// Baixa a prioridade da thread atual (embeddings): cede a CPU para a busca e o crawler.
+pub fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: setpriority na própria thread; só aumenta o "nice", o que não exige privilégio
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+    }
+}
+
+/// Avisa no log quando o runtime fica travado (tarefas sem conseguir rodar por mais de 1 s).
+pub fn spawn_stall_watch(name: &'static str) {
+    tokio::spawn(async move {
+        let tick = std::time::Duration::from_millis(250);
+        let mut last_warn: Option<std::time::Instant> = None;
+        loop {
+            let t = std::time::Instant::now();
+            tokio::time::sleep(tick).await;
+            let lag = t.elapsed().saturating_sub(tick);
+            if lag > std::time::Duration::from_secs(1)
+                && last_warn.is_none_or(|w| w.elapsed() > std::time::Duration::from_secs(30))
+            {
+                tracing::warn!(
+                    atraso_ms = lag.as_millis() as u64,
+                    "{name}: execução travada"
+                );
+                last_warn = Some(std::time::Instant::now());
+            }
+        }
+    });
+}
+
+fn main() -> Result<()> {
+    // os embeddings (candle) usam o pool do rayon: um núcleo a menos que o total e prioridade
+    // baixa, para não disputar CPU com a busca. Definido antes de qualquer thread existir.
+    let embed_threads = cpu_count().saturating_sub(1).max(1);
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        // SAFETY: ainda não há outras threads (o runtime é criado logo abaixo)
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", embed_threads.to_string()) };
+    }
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(embed_threads)
+        .thread_name(|i| format!("embed-{i}"))
+        .start_handler(|_| lower_priority())
+        .build_global();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             // html5ever/selectors avisam de HTML malformado o tempo todo ("foster
@@ -64,6 +121,24 @@ async fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Healthcheck => {
+            // usado pelo HEALTHCHECK do Docker: o Swarm/Traefik só mandam tráfego quando responde
+            let addr = std::env::var("HTTP_ADDR").unwrap_or_default();
+            if addr.trim().is_empty() {
+                return Ok(());
+            }
+            let port = addr.rsplit(':').next().unwrap_or("8080");
+            let r = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(4))
+                .no_proxy()
+                .build()?
+                .get(format!("http://127.0.0.1:{port}/healthz"))
+                .send()
+                .await?;
+            if !r.status().is_success() {
+                anyhow::bail!("healthz respondeu HTTP {}", r.status());
+            }
+        }
         Command::Crawl(cfg) => {
             restore_on_start(&cfg).await?;
             let crawler = crawler::Crawler::new(cfg)?;
@@ -129,6 +204,7 @@ async fn run(cli: Cli) -> Result<()> {
             let answer = answer::AnswerService::new(llm);
             let ents = entities::Entities::open(&storage.data_dir, entities);
             ents.spawn_background();
+            spawn_stall_watch("servidor HTTP");
             server::serve(
                 &addr,
                 svc,

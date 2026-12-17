@@ -35,6 +35,9 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 ENV DATA_DIR=/data RUST_LOG=info
 VOLUME ["/data"]
 EXPOSE 8080
+# o Swarm/Traefik só mandam tráfego quando a busca responde (sem HTTP_ADDR, sempre saudável)
+HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=3 \
+    CMD ["kobbo-search", "healthcheck"]
 # entrypoint corrige o dono do volume e baixa para o usuário kobbo (uid 10001)
 # tini repassa o SIGTERM do Docker: o crawler fecha o WARC, faz commit do índice e sai limpo
 ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]

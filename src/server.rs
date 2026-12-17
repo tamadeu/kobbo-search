@@ -98,6 +98,7 @@ pub async fn serve(
         .route("/static/{*path}", get(static_file))
         .merge(crate::admin::routes())
         .with_state(state);
+    let app = app.layer(axum::middleware::from_fn(log_slow_requests));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(addr, "API de busca no ar");
     axum::serve(listener, app).await?;
@@ -306,6 +307,18 @@ async fn entity_image(
             StatusCode::NOT_FOUND.into_response()
         }
     }
+}
+
+/// Registra requisições que demoraram mais de 2 s (só o caminho, sem a busca em si).
+async fn log_slow_requests(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let start = std::time::Instant::now();
+    let path = req.uri().path().to_owned();
+    let res = next.run(req).await;
+    let took = start.elapsed();
+    if took > std::time::Duration::from_secs(2) {
+        tracing::warn!(caminho = %path, ms = took.as_millis() as u64, "requisição lenta");
+    }
+    res
 }
 
 async fn healthz(State(st): State<AppState>) -> impl IntoResponse {

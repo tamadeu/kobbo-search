@@ -87,6 +87,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: EntitiesCmd,
     },
+    /// Confere se a busca está respondendo (HEALTHCHECK do Docker; usa HTTP_ADDR)
+    Healthcheck,
     /// Mostra contadores do estado do crawler
     Stats {
         #[command(flatten)]

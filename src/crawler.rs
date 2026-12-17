@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::answer::AnswerService;
 use crate::clickhouse::{ClickHouse, CrawlLogRow, LinkRow, Row, ts_now};
@@ -56,6 +56,8 @@ pub struct Crawler {
     search: OnceLock<Arc<SearchService>>,
     backup_status: RwLock<BackupStatus>,
     s3: Option<crate::s3::Store>,
+    /// limita o trabalho pesado de CPU (parse, indexação) ao número de núcleos
+    cpu: Arc<Semaphore>,
 }
 
 /// Situação do último backup, para o painel.
@@ -215,6 +217,7 @@ impl Crawler {
             search: OnceLock::new(),
             backup_status: RwLock::new(BackupStatus::default()),
             s3,
+            cpu: Arc::new(Semaphore::new(crate::cpu_count())),
         }))
     }
 
@@ -295,7 +298,11 @@ impl Crawler {
             }
             let sem2 = sem.clone();
             let texts: Vec<String> = items.iter().map(|(_, _, t)| t.clone()).collect();
-            let res = tokio::task::spawn_blocking(move || sem2.embedder.embed(&texts)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                crate::lower_priority();
+                sem2.embedder.embed(&texts)
+            })
+            .await;
             match res {
                 Ok(Ok(vecs)) => {
                     for ((_, url, _), v) in items.iter().zip(vecs) {
@@ -636,8 +643,11 @@ impl Crawler {
                 t.tick().await;
                 loop {
                     t.tick().await;
-                    if let Err(e) = me.indexer.commit() {
-                        warn!("commit do índice falhou: {e:#}");
+                    let me2 = me.clone();
+                    match tokio::task::spawn_blocking(move || me2.indexer.commit()).await {
+                        Ok(Err(e)) => warn!("commit do índice falhou: {e:#}"),
+                        Err(e) => warn!("commit do índice falhou: {e}"),
+                        Ok(Ok(())) => {}
                     }
                 }
             });
@@ -723,12 +733,31 @@ impl Crawler {
                 self.cfg.entities.clone(),
             );
             ents.spawn_background();
-            tokio::spawn(async move {
-                if let Err(e) = crate::server::serve(&addr, svc2, Some(me), ch, answer, ents).await
-                {
-                    warn!("servidor HTTP parou: {e:#}");
-                }
-            });
+            // runtime próprio: o crawler, mesmo no pico, não segura as requisições da busca
+            std::thread::Builder::new()
+                .name("http".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(crate::cpu_count().max(2))
+                        .thread_name("http")
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            error!("runtime do servidor HTTP: {e}");
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        crate::spawn_stall_watch("servidor HTTP");
+                        if let Err(e) =
+                            crate::server::serve(&addr, svc2, Some(me), ch, answer, ents).await
+                        {
+                            error!("servidor HTTP parou: {e:#}");
+                        }
+                    });
+                })?;
         }
 
         // HostRank periódico (precisa do grafo no ClickHouse)
@@ -748,6 +777,13 @@ impl Crawler {
 
         let sem = Arc::new(Semaphore::new(self.cfg.max_concurrency));
         let started = Instant::now();
+        crate::spawn_stall_watch("crawler");
+        // depois de reiniciar há muita página pronta de uma vez: a concorrência sobe
+        // aos poucos (8 no início, máximo em 2 minutos) em vez de disparar tudo
+        let ramp = |elapsed: Duration| -> usize {
+            let max = self.cfg.max_concurrency;
+            (8 + elapsed.as_secs() as usize * max / 120).min(max)
+        };
         let mut last_report = Instant::now();
         let mut last_gc = Instant::now();
 
@@ -779,11 +815,13 @@ impl Crawler {
                 continue;
             }
 
-            let free = sem.available_permits();
-            if free == 0 {
+            let in_use = self.cfg.max_concurrency - sem.available_permits();
+            let allowed = ramp(started.elapsed());
+            if in_use >= allowed {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
+            let free = allowed - in_use;
             let items = self.store.pop_ready(free.min(512))?;
             if items.is_empty() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -818,13 +856,22 @@ impl Crawler {
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || me.save_side_indexes()).await;
         }
-        let _all = sem.acquire_many(self.cfg.max_concurrency as u32).await?;
-        self.indexer.commit()?;
-        self.warc.finish().await?;
+        // o Swarm mata o processo 10 s depois do sinal: espera no máximo 4 s pelas
+        // páginas em andamento, grava o índice e deixa o envio do WARC para a próxima subida
+        let wait = sem.acquire_many(self.cfg.max_concurrency as u32);
+        if tokio::time::timeout(Duration::from_secs(4), wait)
+            .await
+            .is_err()
+        {
+            info!("parando sem esperar as páginas que ainda estavam baixando");
+        }
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.indexer.commit()).await??;
+        self.warc.close_local()?;
         self.store.flush()?;
         // dá tempo do último lote do ClickHouse sair
         if self.ch.enabled() {
-            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
         info!(
             paginas = self.pages.load(Ordering::Relaxed),
@@ -976,8 +1023,17 @@ impl Crawler {
             }
         };
 
-        let html = decode_html(&body, &content_type);
-        let parsed = parse_html(&final_url, &html);
+        // trabalho pesado de CPU fora das threads assíncronas (que também atendem o resto)
+        let (parsed, page_simhash, content_hash) = {
+            let _cpu = self.cpu.acquire().await;
+            tokio::task::block_in_place(|| {
+                let html = decode_html(&body, &content_type);
+                let parsed = parse_html(&final_url, &html);
+                let sh = simhash::simhash(&parsed.text);
+                let ch = xxhash_rust::xxh3::xxh3_64(parsed.text.as_bytes());
+                (parsed, sh, ch)
+            })
+        };
 
         // links → fronteira e grafo
         let next_depth = item.depth.saturating_add(1);
@@ -1020,7 +1076,6 @@ impl Crawler {
         }
 
         // quase-duplicatas (mesmo conteúdo em outra URL)
-        let page_simhash = simhash::simhash(&parsed.text);
         if skip_reason.is_none() {
             if let Some(h) = page_simhash {
                 if self.store.find_near_duplicate(&final_url, h)?.is_some() {
@@ -1036,21 +1091,24 @@ impl Crawler {
         if should_index {
             let title = parsed.title.as_deref().unwrap_or_default();
             let desc = parsed.description.as_deref().unwrap_or_default();
-            self.vocab.add_document(title, desc, &parsed.text);
-            if self.cfg.semantic.semantic {
-                self.store.enqueue_embed(
-                    final_url.as_str(),
-                    &embed::passage_text(title, desc, &parsed.text),
-                )?;
-            }
-            self.indexer.upsert(&IndexDoc {
-                url: final_url.as_str(),
-                host: &src_host,
-                title: parsed.title.as_deref().unwrap_or_default(),
-                description: parsed.description.as_deref().unwrap_or_default(),
-                body: &parsed.text,
-                lang: &lang,
-                fetched_at: chrono::Utc::now().timestamp(),
+            let _cpu = self.cpu.acquire().await;
+            tokio::task::block_in_place(|| -> Result<()> {
+                self.vocab.add_document(title, desc, &parsed.text);
+                if self.cfg.semantic.semantic {
+                    self.store.enqueue_embed(
+                        final_url.as_str(),
+                        &embed::passage_text(title, desc, &parsed.text),
+                    )?;
+                }
+                self.indexer.upsert(&IndexDoc {
+                    url: final_url.as_str(),
+                    host: &src_host,
+                    title,
+                    description: desc,
+                    body: &parsed.text,
+                    lang: &lang,
+                    fetched_at: chrono::Utc::now().timestamp(),
+                })
             })?;
         } else if prev.is_some() {
             // estava no índice e deixou de valer
@@ -1058,7 +1116,6 @@ impl Crawler {
         }
 
         // recrawl adaptativo: mudou → volta mais cedo; igual → espaça
-        let content_hash = xxhash_rust::xxh3::xxh3_64(parsed.text.as_bytes());
         let recrawl_secs = self.next_recrawl_secs(prev.as_ref(), content_hash, status.as_u16());
         if let Some(secs) = recrawl_secs {
             self.store

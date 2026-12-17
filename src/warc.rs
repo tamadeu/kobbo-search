@@ -199,6 +199,16 @@ impl WarcWriter {
     }
 
     /// Fecha o arquivo atual e envia o que estiver pendente (usado no shutdown).
+    /// Fecha o arquivo atual e o deixa na fila de envio (enviado na próxima subida).
+    pub fn close_local(&self) -> Result<()> {
+        let current = self.current.lock().unwrap().take();
+        if let Some(f) = current {
+            self.close(f)?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub async fn finish(&self) -> Result<()> {
         let current = self.current.lock().unwrap().take();
         if let Some(f) = current {
