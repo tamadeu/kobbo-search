@@ -39,6 +39,9 @@ struct SearchParams {
     page: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+    /// "1" = modo Perguntar (gera o resumo com IA sempre)
+    #[serde(default)]
+    ia: Option<String>,
 }
 
 impl SearchParams {
@@ -84,6 +87,7 @@ pub async fn serve(
         .route("/api/click", post(api_click))
         .route("/api/answer", get(api_answer))
         .route("/healthz", get(healthz))
+        .route("/static/{*path}", get(static_file))
         .merge(crate::admin::routes())
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -229,10 +233,42 @@ async fn healthz(State(st): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+#[derive(rust_embed::RustEmbed)]
+#[folder = "static/"]
+struct Static;
+
+/// Fontes e outros arquivos da página pública, embutidos no binário.
+async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    match Static::get(&path) {
+        Some(f) => (
+            [
+                (header::CONTENT_TYPE, f.metadata.mimetype().to_owned()),
+                (header::CACHE_CONTROL, "public, max-age=604800".to_owned()),
+            ],
+            f.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// O que a página precisa saber além dos resultados.
+struct Ctx {
+    /// resposta com IA disponível (mostra o modo "Perguntar")
+    ask_enabled: bool,
+    /// o usuário escolheu "Perguntar"
+    ask: bool,
+}
+
 async fn page(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Response {
     let q = p.q.trim().to_owned();
+    let ctx = Ctx {
+        ask_enabled: st.answer.is_some(),
+        ask: st.answer.is_some() && p.ia.as_deref() == Some("1"),
+    };
     if q.is_empty() {
-        return Html(layout("", &home(st.search.num_docs()))).into_response();
+        let top = st.search.signals.top(8);
+        return Html(layout("", &home(st.search.num_docs(), &top), &ctx)).into_response();
     }
     let page_n = p.page();
     let results = match run_search(
@@ -247,68 +283,194 @@ async fn page(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Resp
         Err(resp) => return resp,
     };
     log_search(&st, &results, page_n);
-    let answer = (st.answer.is_some() && page_n == 1 && !results.hits.is_empty())
-        .then(|| looks_like_question(&results.query));
-    Html(layout(&q, &results_html(&results, page_n, answer))).into_response()
+    let answer = (ctx.ask_enabled && page_n == 1 && !results.hits.is_empty())
+        .then(|| ctx.ask || looks_like_question(&results.query));
+    let related = if page_n == 1 {
+        st.search.signals.suggest(&results.query, 4)
+    } else {
+        vec![]
+    };
+    Html(layout(
+        &q,
+        &results_html(&results, page_n, answer, &related),
+        &ctx,
+    ))
+    .into_response()
 }
 
-fn home(docs: u64) -> String {
+const ICON_HISTORY: &str = r#"<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>"#;
+const ICON_SPARK: &str = r#"<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></svg>"#;
+
+fn home(docs: u64, top: &[String]) -> String {
+    let chips = |items: &[(String, String)]| -> String {
+        items
+            .iter()
+            .map(|(q, label)| {
+                format!(
+                    r#"<a class="chip" href="/?q={}">{}</a>"#,
+                    url_encode(q),
+                    html_escape(label)
+                )
+            })
+            .collect()
+    };
+    let explore = if top.is_empty() {
+        let tips: Vec<(String, String)> = [
+            ("\"pão de fermentação natural\"", "\"frase exata\""),
+            ("imposto de renda site:gov.br", "site:gov.br"),
+            ("receita bolo -chocolate", "-excluir palavra"),
+            ("vinho OR espumante", "isto OR aquilo"),
+        ]
+        .iter()
+        .map(|(q, l)| (q.to_string(), l.to_string()))
+        .collect();
+        format!(
+            r#"<section class="sec"><h2 class="label">Dicas de busca</h2><div class="chips">{}</div></section>"#,
+            chips(&tips)
+        )
+    } else {
+        let items: Vec<(String, String)> = top.iter().map(|q| (q.clone(), q.clone())).collect();
+        format!(
+            r#"<section class="sec"><h2 class="label">Em alta</h2><div class="chips">{}</div></section>"#,
+            chips(&items)
+        )
+    };
     format!(
-        r#"<main class="home">
-  <h1 class="logo big">kobbo<span>search</span></h1>
-  <form action="/" method="get" class="box">
-    <input name="q" autofocus placeholder="Pesquisar na web" aria-label="Pesquisar" autocomplete="off">
-    <button>Buscar</button>
-  </form>
-  <p class="muted">{} páginas no índice</p>
-</main>"#,
+        r##"<header class="topbar">
+  <a href="/" class="logo">kobbo<span>search</span></a>
+  <a class="icon-btn" href="#recentes" aria-label="Buscas recentes">{ICON_HISTORY}</a>
+</header>
+<section class="hello">
+  <p class="greet" id="greet">Olá</p>
+  <h1>O que você quer encontrar hoje?</h1>
+</section>
+<!--dock-->
+<section class="sec" id="recentes" hidden>
+  <div class="sec-head"><h2 class="label">Continuar</h2><button type="button" class="link-btn" id="clear-recent">Limpar</button></div>
+  <div class="recent" id="recent-list"></div>
+  <p class="hint">Suas buscas ficam só neste aparelho.</p>
+</section>
+{explore}
+<p class="hint foot">{} páginas no índice</p>"##,
         fmt_int(docs)
     )
 }
 
+/// Inicial e cor estáveis por host, no lugar do favicon (que exigiria buscar no site).
+fn host_badge(host: &str) -> String {
+    const TINTS: [(&str, &str); 6] = [
+        ("#E4E9FF", "#2A3FB0"),
+        ("#E1F1EA", "#1D6B4F"),
+        ("#FBE7DF", "#9A3B17"),
+        ("#EFE6FA", "#5F3696"),
+        ("#FFF1D6", "#7A5300"),
+        ("#E3EEF5", "#245570"),
+    ];
+    let name = host.trim_start_matches("www.");
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "·".into());
+    let h = name
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let (bg, fg) = TINTS[(h % TINTS.len() as u32) as usize];
+    format!(
+        r#"<span class="fav" aria-hidden="true" style="background:{bg};color:{fg}">{}</span>"#,
+        html_escape(&letter)
+    )
+}
+
+/// Caminho da URL sem esquema e host, para exibir ao lado do site.
+fn url_path(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => {
+            let p = u.path().trim_end_matches('/');
+            let p = p.trim_start_matches('/').replace('/', " › ");
+            truncate(&p, 48)
+        }
+        Err(_) => String::new(),
+    }
+}
+
 /// `answer`: None = sem IA; Some(true) = gera sozinha; Some(false) = botão.
-fn results_html(r: &SearchResults, page_n: usize, answer: Option<bool>) -> String {
+fn results_html(
+    r: &SearchResults,
+    page_n: usize,
+    answer: Option<bool>,
+    related: &[String],
+) -> String {
     let mut h = String::new();
     if let Some(orig) = &r.corrected_from {
         h.push_str(&format!(
-            r#"<p class="fix">Mostrando resultados para <a href="/?q={}"><b><i>{}</i></b></a>. Nada encontrado para <i>{}</i>.</p>"#,
+            r#"<p class="fix">Mostrando resultados para <a href="/?q={}">{}</a>. Nada encontrado para <i>{}</i>.</p>"#,
             url_encode(&r.query),
             html_escape(&r.query),
             html_escape(orig)
         ));
     } else if let Some(dym) = &r.did_you_mean {
         h.push_str(&format!(
-            r#"<p class="fix">Você quis dizer: <a href="/?q={}"><b><i>{}</i></b></a>?</p>"#,
+            r#"<p class="fix">Você quis dizer <a href="/?q={}">{}</a>?</p>"#,
             url_encode(dym),
             html_escape(dym)
         ));
     }
+    let related_html = if related.is_empty() {
+        String::new()
+    } else {
+        let items: String = related
+            .iter()
+            .map(|q| {
+                format!(
+                    r#"<a class="deeper" href="/?q={}">{}<span aria-hidden="true">→</span></a>"#,
+                    url_encode(q),
+                    html_escape(q)
+                )
+            })
+            .collect();
+        format!(r#"<div class="label sm">Aprofundar</div><div class="deepers">{items}</div>"#)
+    };
     if let Some(auto) = answer {
         h.push_str(&format!(
-            r#"<section id="answer" class="answer" data-auto="{}">
-  <div class="ans-head">✦ Resposta com IA</div>
+            r#"<section id="answer" class="card answer" data-auto="{}" aria-live="polite">
+  <div class="ans-head">{ICON_SPARK}Resumo</div>
   <div class="ans-body">{}</div>
   {}
   <div class="ans-src"></div>
-  <p class="ans-note">Gerada por IA a partir das páginas encontradas. Confira nas fontes.</p>
+  <p class="ans-note"{}>Gerado por IA a partir das páginas abaixo. Confira nas fontes.</p>
+  {}
 </section>"#,
             u8::from(auto),
-            if auto { "Gerando…" } else { "" },
+            if auto { "Lendo as páginas…" } else { "" },
             if auto {
                 ""
             } else {
-                r#"<button class="ans-btn" type="button">Gerar resposta</button>"#
+                r#"<button class="ans-btn" type="button">Resumir com IA</button>"#
+            },
+            if auto { "" } else { " hidden" },
+            if related_html.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="divider"></div>{related_html}"#)
             }
         ));
     }
+    let stats = if r.total == 0 {
+        String::new()
+    } else {
+        format!(
+            r#"<span class="hint">Cerca de {} · {} s</span>"#,
+            fmt_int(r.total as u64),
+            format!("{:.2}", r.took_ms as f64 / 1000.0).replace('.', ",")
+        )
+    };
     h.push_str(&format!(
-        r#"<p class="muted stats">Cerca de {} resultados ({:.2} s)</p>"#,
-        fmt_int(r.total as u64),
-        r.took_ms as f64 / 1000.0
+        r#"<div class="sec-head web"><h2 class="label">Na web</h2>{stats}</div>"#
     ));
     if r.hits.is_empty() {
         h.push_str(&format!(
-            r#"<p class="empty">Nenhum resultado para <b>{}</b>. Tente outras palavras.</p>"#,
+            r#"<p class="card empty">Nenhum resultado para <b>{}</b>. Tente outras palavras ou menos termos.</p>"#,
             html_escape(&r.query)
         ));
     }
@@ -318,43 +480,50 @@ fn results_html(r: &SearchResults, page_n: usize, answer: Option<bool>) -> Strin
         } else {
             &hit.title
         };
+        let path = url_path(&hit.url);
         h.push_str(&format!(
-            r#"<article class="hit">
-  <div class="host">{host}</div>
-  <a class="title" href="{url}" rel="noopener" data-pos="{pos}">{title}</a>
-  <div class="url">{url_txt}</div>
+            r#"<article class="card hit">
+  <a class="hit-link" href="{url}" rel="noopener" data-pos="{pos}">
+    <span class="src">{badge}<span class="src-txt"><span class="host">{host}</span>{path}</span></span>
+    <span class="title">{title}</span>
+  </a>
   <p class="snippet">{snippet}</p>
 </article>"#,
-            host = html_escape(&hit.host),
             url = html_escape(&hit.url),
-            url_txt = html_escape(&truncate(&hit.url, 90)),
+            badge = host_badge(&hit.host),
+            host = html_escape(hit.host.trim_start_matches("www.")),
+            path = if path.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<span class="path"> › {}</span>"#, html_escape(&path))
+            },
             title = html_escape(title),
             snippet = hit.snippet,
             pos = r.offset + i + 1,
         ));
     }
+    if answer.is_none() && !related_html.is_empty() {
+        h.push_str(&format!(
+            r#"<section class="card related">{related_html}</section>"#
+        ));
+    }
 
     let pages = r.total.div_ceil(PER_PAGE).min(MAX_PAGE);
     if pages > 1 {
-        h.push_str(r#"<nav class="pager">"#);
         let qenc = url_encode(&r.query);
+        h.push_str(r#"<nav class="pager" aria-label="Páginas">"#);
         if page_n > 1 {
             h.push_str(&format!(
-                r#"<a href="/?q={qenc}&page={}">‹ Anterior</a>"#,
+                r#"<a class="chip" href="/?q={qenc}&page={}">‹ Anterior</a>"#,
                 page_n - 1
             ));
         }
-        let from = page_n.saturating_sub(4).max(1);
-        for i in from..=(from + 8).min(pages) {
-            if i == page_n {
-                h.push_str(&format!("<b>{i}</b>"));
-            } else {
-                h.push_str(&format!(r#"<a href="/?q={qenc}&page={i}">{i}</a>"#));
-            }
-        }
+        h.push_str(&format!(
+            r#"<span class="hint">Página {page_n} de {pages}</span>"#
+        ));
         if page_n < pages {
             h.push_str(&format!(
-                r#"<a href="/?q={qenc}&page={}">Próxima ›</a>"#,
+                r#"<a class="chip strong" href="/?q={qenc}&page={}">Próxima ›</a>"#,
                 page_n + 1
             ));
         }
@@ -363,16 +532,59 @@ fn results_html(r: &SearchResults, page_n: usize, answer: Option<bool>) -> Strin
     h
 }
 
-fn layout(q: &str, body: &str) -> String {
-    let header = if q.is_empty() {
-        String::new()
-    } else {
+fn dock(q: &str, ctx: &Ctx) -> String {
+    let modes = if ctx.ask_enabled {
         format!(
-            r#"<header class="top">
-  <a href="/" class="logo">kobbo<span>search</span></a>
-  <form action="/" method="get" class="box small"><input name="q" value="{}" aria-label="Pesquisar" autocomplete="off"><button>Buscar</button></form>
-</header>"#,
-            html_escape(q)
+            r#"<div class="modes" role="radiogroup" aria-label="Modo">
+    <label><input type="radio" name="ia" value="0"{}><span>Buscar</span></label>
+    <label><input type="radio" name="ia" value="1"{}><span>Perguntar</span></label>
+  </div>"#,
+            if ctx.ask { "" } else { " checked" },
+            if ctx.ask { " checked" } else { "" },
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<div class="dock">
+<form action="/" method="get" class="search" role="search">
+  <div class="field">
+    <label for="q" class="sr">Pesquisar</label>
+    <input id="q" name="q" value="{v}" placeholder="{ph}" autocomplete="off" enterkeyhint="search" autocapitalize="off" spellcheck="false">
+    <button type="button" class="ghost" id="clear" aria-label="Limpar"{clear_hidden}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <button type="button" class="ghost" id="mic" aria-label="Falar" hidden><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    <button class="go" aria-label="Buscar"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg></button>
+  </div>
+  {modes}
+</form>
+</div>"#,
+        v = html_escape(q),
+        ph = if ctx.ask_enabled {
+            "Pesquise ou pergunte…"
+        } else {
+            "Pesquisar na web"
+        },
+        clear_hidden = if q.is_empty() { " hidden" } else { "" },
+    )
+}
+
+fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
+    let dock = dock(q, ctx);
+    let (page_cls, main) = if q.is_empty() {
+        ("home", body.replacen("<!--dock-->", &dock, 1))
+    } else {
+        (
+            "serp",
+            format!(
+                r#"<header class="rhead">
+  <a href="/" class="icon-btn plain" aria-label="Início"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></a>
+  <h1><a href="/" class="logo sm">kobbo<span>search</span></a><span class="rq">{}</span></h1>
+  <button type="button" class="icon-btn" id="share" aria-label="Compartilhar busca" hidden><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
+</header>
+{dock}
+{body}"#,
+                html_escape(q)
+            ),
         )
     };
     let title = if q.is_empty() {
@@ -381,101 +593,252 @@ fn layout(q: &str, body: &str) -> String {
         format!("{} - Kobbo Search", html_escape(q))
     };
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F3F4F7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E1014" media="(prefers-color-scheme: dark)">
 <title>{title}</title>
-<style>
-:root{{--bg:#fff;--fg:#1d1d1f;--muted:#6b6b70;--line:#e5e5ea;--accent:#1f4fd8;--link:#1a0dab;--soft:#f4f4f6;--btn:#fff}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#111214;--fg:#e8e8ea;--muted:#9a9aa2;--line:#2a2b30;--accent:#7aa2ff;--link:#8ab4f8;--soft:#1b1c20;--btn:#0b1020}}}}
-*{{box-sizing:border-box}}body{{margin:0;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}}
-.logo{{font-weight:800;letter-spacing:-.03em;color:var(--fg);text-decoration:none;font-size:22px}}.logo span{{color:var(--accent);font-weight:500;margin-left:2px}}
-.logo.big{{font-size:56px;margin:0 0 28px}}
-.home{{min-height:80vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px}}
-.box{{display:flex;width:100%;max-width:640px;border:1px solid var(--line);border-radius:999px;overflow:hidden;background:var(--soft)}}
-.box input{{flex:1;border:0;padding:14px 20px;font:inherit;background:transparent;color:var(--fg);outline:none;min-width:0}}
-.box button{{border:0;padding:0 22px;font:inherit;font-weight:600;background:var(--accent);color:var(--btn);cursor:pointer}}
-.box.small input{{padding:10px 16px}}
-.top{{display:flex;gap:24px;align-items:center;padding:16px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}}
-.top .box{{max-width:600px;flex:1}}
-.results{{max-width:680px;padding:8px 24px 48px;margin-left:clamp(0px,8vw,160px)}}
-.muted{{color:var(--muted);font-size:14px}}.stats{{margin:12px 0 20px}}
-.hit{{margin:0 0 26px}}.hit .host{{font-size:13px;color:var(--muted)}}
-.hit .title{{display:inline-block;font-size:20px;line-height:1.3;color:var(--link);text-decoration:none;margin:2px 0}}.hit .title:hover{{text-decoration:underline}}
-.hit .url{{font-size:13px;color:var(--muted);word-break:break-all}}
-.snippet{{margin:6px 0 0;font-size:15px;color:var(--fg);opacity:.9}}.snippet b{{font-weight:700}}
-.pager{{display:flex;gap:14px;flex-wrap:wrap;margin-top:32px}}.pager a{{color:var(--link);text-decoration:none}}
-.empty{{margin-top:32px}}
-.box{{position:relative;overflow:visible}}.box input{{border-radius:999px 0 0 999px}}.box button{{border-radius:0 999px 999px 0}}
-.sug{{display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);margin:0;padding:6px 0;list-style:none;background:var(--bg);border:1px solid var(--line);border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.18);z-index:10;text-align:left}}
-.sug li{{padding:8px 18px;cursor:pointer}}.sug li.on,.sug li:hover{{background:var(--soft)}}
-.fix{{margin:4px 0 18px;font-size:15px}}.fix a{{color:var(--link)}}
-.answer{{border:1px solid var(--line);background:var(--soft);border-radius:14px;padding:14px 16px;margin:0 0 26px}}
-.ans-head{{font-weight:700;font-size:14px;color:var(--accent);margin-bottom:6px}}
-.ans-body{{font-size:15px;line-height:1.6}}.answer.loading .ans-body::after{{content:"▍";animation:blink 1s steps(1) infinite;color:var(--accent)}}
-@keyframes blink{{50%{{opacity:0}}}}
-.cite{{display:inline-block;min-width:18px;padding:0 5px;margin:0 1px;border-radius:9px;background:var(--accent);color:var(--btn);font-size:11px;font-weight:700;text-align:center;text-decoration:none;vertical-align:2px}}
-.ans-src{{display:flex;flex-direction:column;gap:2px;margin-top:10px;font-size:13px}}.ans-src a{{color:var(--link);text-decoration:none}}
-.ans-btn{{font:inherit;font-weight:600;border:1px solid var(--accent);color:var(--accent);background:transparent;border-radius:999px;padding:6px 14px;cursor:pointer}}
-.ans-note{{margin:10px 0 0;font-size:12px;color:var(--muted)}}
-@media (max-width:640px){{.top{{gap:12px;padding:12px 16px}}.top .box{{flex-basis:100%}}.results{{margin-left:0;padding:4px 16px 40px}}.logo.big{{font-size:44px}}.hit .title{{font-size:18px}}}}
-</style></head><body data-q="{dq}">
-{header}
-<div class="{cls}">{body}</div>
+<link rel="preload" href="/static/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<style>{css}</style></head>
+<body class="{page_cls}" data-q="{dq}">
+<main class="wrap">
+{main}
+</main>
 <script>{script}</script>
-</body></html>"#,
-        cls = if q.is_empty() { "" } else { "results" },
+</body></html>"##,
+        css = PAGE_CSS,
         dq = html_escape(q),
         script = PAGE_JS
     )
 }
 
-/// Autocomplete, registro de cliques e resposta com IA (sem dependências).
+/// Estilo da página pública (conceito "busca no alcance do polegar").
+const PAGE_CSS: &str = r#"
+@font-face{font-family:Inter;src:url(/static/fonts/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Space Grotesk";src:url(/static/fonts/space-grotesk.woff2) format("woff2");font-weight:300 700;font-display:swap}
+:root{--bg:#F3F4F7;--card:#fff;--fg:#12151C;--muted:#5B6170;--line:#E2E5EB;--chip:#EEF0F4;--accent:#3B5BFD;--on-accent:#fff;--visited:#5B3FB0;--shadow:0 6px 24px rgba(18,21,28,.08);color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0E1014;--card:#171A21;--fg:#ECEEF2;--muted:#9AA1AF;--line:#262A33;--chip:#1F232C;--accent:#7B93FF;--on-accent:#0E1014;--visited:#B9A2F2;--shadow:0 6px 24px rgba(0,0,0,.4)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.wrap{max-width:680px;margin:0 auto;padding:0 16px 172px}
+.logo{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;font-size:20px;letter-spacing:-.03em}.logo span{color:var(--accent);font-weight:500;margin-left:1px}
+.icon-btn{width:44px;height:44px;flex:none;border-radius:22px;border:1px solid var(--line);background:var(--card);display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer}
+.icon-btn.plain{border:0;background:transparent}
+.icon-btn[hidden]{display:none}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:calc(16px + env(safe-area-inset-top)) 8px 0}
+.hello{padding:28px 8px 4px}
+.greet{margin:0 0 8px;font-size:14px;color:var(--muted)}
+.hello h1{margin:0;font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:34px;line-height:1.1;letter-spacing:-.02em;max-width:14ch}
+.sec{padding:28px 0 0}
+.sec-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:0 8px 12px}
+.label{margin:0;font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.sec>.label{padding:0 8px 12px}
+.label.sm{letter-spacing:0;text-transform:none;font-size:13px}
+.hint{font-size:13px;color:var(--muted)}
+.sec .hint{padding:10px 8px 0;margin:0}.foot{text-align:center;padding-top:36px}
+.link-btn{border:0;background:none;padding:8px;margin:-8px;font-size:13px;font-weight:500;color:var(--muted);cursor:pointer}
+.recent{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding:0 8px 4px;margin:0 -8px;scrollbar-width:none}
+.recent::-webkit-scrollbar{display:none}
+.rcard{flex:0 0 236px;scroll-snap-align:start;background:var(--card);border-radius:20px;padding:16px;display:flex;flex-direction:column;gap:10px;min-height:112px}
+.rmeta{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:4px;background:var(--accent);flex:none}.rcard+.rcard .dot{background:var(--line)}
+.rq-t{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:18px;line-height:1.25;overflow-wrap:anywhere}
+.chips{display:flex;flex-wrap:wrap;gap:8px;padding:0 8px}
+.chip{display:inline-flex;align-items:center;min-height:40px;font-size:14px;padding:8px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line)}
+.chip.strong{background:var(--fg);color:var(--bg);border-color:var(--fg);font-weight:500}
+.dock{position:fixed;left:0;right:0;bottom:0;z-index:20;background:var(--bg);border-top:1px solid var(--line);padding:14px 16px calc(14px + env(safe-area-inset-bottom))}
+.search{max-width:648px;margin:0 auto;position:relative}
+.field{display:flex;align-items:center;gap:4px;background:var(--card);border-radius:28px;padding:6px 6px 6px 20px;box-shadow:var(--shadow);border:1px solid transparent}
+.field:focus-within{border-color:var(--accent)}
+.field input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--fg);font:16px Inter,system-ui,sans-serif;height:44px}
+.field input::-webkit-search-cancel-button{display:none}
+.ghost{width:44px;height:44px;flex:none;border:0;background:transparent;border-radius:22px;display:inline-flex;align-items:center;justify-content:center;color:var(--muted);cursor:pointer;padding:0}
+.ghost[hidden]{display:none}
+.ghost.on{color:var(--accent)}
+.go{width:44px;height:44px;flex:none;border:0;border-radius:22px;background:var(--accent);color:var(--on-accent);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
+.modes{display:flex;justify-content:center;gap:28px;padding-top:12px;font-size:13px;font-weight:500;color:var(--muted)}
+.modes label{position:relative;cursor:pointer}
+.modes input{position:absolute;opacity:0;width:1px;height:1px}
+.modes span{display:inline-block;padding:4px 8px;border-bottom:2px solid transparent}
+.modes input:checked+span{color:var(--fg);font-weight:600;border-color:var(--accent)}
+.modes input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.sug{display:none;position:absolute;left:0;right:0;bottom:calc(100% + 10px);margin:0;padding:6px 0;list-style:none;background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);z-index:30;max-height:50vh;overflow:auto}
+.sug li{padding:11px 20px;cursor:pointer}.sug li.on,.sug li:hover{background:var(--chip)}
+.rhead{display:flex;align-items:center;gap:8px;padding:calc(12px + env(safe-area-inset-top)) 0 12px}
+.rhead h1{flex:1;min-width:0;margin:0;font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:20px;line-height:1.2;overflow-wrap:anywhere}
+.rhead .logo.sm{display:none}
+.card{background:var(--card);border-radius:20px}
+.fix{margin:0 4px 14px;font-size:15px}.fix a{color:var(--accent);font-weight:600}
+.answer{padding:18px;margin:0 0 20px;display:flex;flex-direction:column;gap:12px}
+.ans-head{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}
+.ans-body{font-size:15px;line-height:1.55}.ans-body:empty{display:none}
+.answer.loading .ans-body::after{content:"▍";animation:blink 1s steps(1) infinite;color:var(--accent)}
+@keyframes blink{50%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.answer.loading .ans-body::after{animation:none}}
+.cite{display:inline-block;min-width:18px;padding:0 5px;margin:0 1px;border-radius:9px;background:var(--chip);color:var(--fg);font-size:11px;font-weight:700;text-align:center;vertical-align:2px}
+.ans-src{display:flex;flex-wrap:wrap;gap:6px;font-size:12px}.ans-src:empty{display:none}
+.ans-src a{padding:6px 10px;border-radius:8px;background:var(--chip);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ans-btn{align-self:flex-start;min-height:40px;font-weight:600;border:1px solid var(--accent);color:var(--accent);background:transparent;border-radius:999px;padding:8px 16px;cursor:pointer}
+.ans-note{margin:0;font-size:12px;color:var(--muted)}.ans-note[hidden]{display:none}
+.divider{height:1px;background:var(--line)}
+.deepers{display:flex;flex-direction:column;gap:8px}
+.deeper{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:44px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);font-size:14px}
+.deeper span{color:var(--muted)}
+.related{padding:18px;margin-top:8px;display:flex;flex-direction:column;gap:12px}
+.sec-head.web{padding:4px 4px 10px}
+.hit{padding:14px 16px;margin:0 0 10px}
+.hit-link{display:flex;flex-direction:column;gap:6px}
+.src{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--muted)}
+.src-txt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.host{color:var(--fg);font-weight:500}
+.fav{width:20px;height:20px;flex:none;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700}
+.title{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:17px;line-height:1.3;overflow-wrap:anywhere}
+.hit-link:visited .title{color:var(--visited)}
+.hit-link:hover .title{text-decoration:underline}
+.snippet{margin:6px 0 0;font-size:14px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}.snippet b{color:var(--fg);font-weight:600}
+.empty{padding:18px;margin:0}
+.pager{display:flex;align-items:center;justify-content:center;gap:16px;padding:16px 0 8px}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (min-width:760px){
+  .wrap{padding:0 24px 64px}
+  .dock{position:sticky;top:0;bottom:auto;border:0;padding:12px 0;margin:0 -8px}
+  .home .dock{position:static;padding:28px 0 0}
+  .sug{top:calc(100% + 10px);bottom:auto}
+  .home .hello{padding-top:12vh}
+  .hello h1{font-size:44px}
+  .rhead .logo.sm{display:inline;margin-right:14px}
+  .rhead .rq{display:none}
+  .rhead{padding-top:20px}
+}
+"#;
+
+/// Autocomplete, voz, buscas recentes (no aparelho), cliques e resposta com IA.
 const PAGE_JS: &str = r#"
 (function () {
-  const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  document.querySelectorAll('form.box').forEach(f => {
-    const inp = f.querySelector('input[name=q]');
-    const box = document.createElement('ul'); box.className = 'sug'; f.appendChild(box);
-    let t, sel = -1, items = [];
-    const render = () => {
-      box.innerHTML = '';
-      items.forEach((s, i) => {
-        const li = document.createElement('li'); li.textContent = s; if (i === sel) li.className = 'on';
-        li.addEventListener('mousedown', e => { e.preventDefault(); inp.value = s; f.submit(); });
-        box.appendChild(li);
-      });
-      box.style.display = items.length ? 'block' : 'none';
-    };
-    inp.addEventListener('input', () => {
-      clearTimeout(t);
-      const v = inp.value;
-      if (v.trim().length < 2) { items = []; render(); return; }
-      t = setTimeout(async () => {
-        try { const r = await fetch('/api/suggest?q=' + encodeURIComponent(v)); if (inp.value === v) { items = await r.json(); sel = -1; render(); } } catch (e) {}
-      }, 120);
-    });
-    inp.addEventListener('keydown', e => {
-      if (!items.length) return;
-      if (e.key === 'ArrowDown') { sel = (sel + 1) % items.length; render(); e.preventDefault(); }
-      else if (e.key === 'ArrowUp') { sel = (sel - 1 + items.length) % items.length; render(); e.preventDefault(); }
-      else if (e.key === 'Enter' && sel >= 0) { inp.value = items[sel]; }
-      else if (e.key === 'Escape') { items = []; render(); }
-    });
-    inp.addEventListener('blur', () => setTimeout(() => { items = []; render(); }, 150));
-  });
-
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  };
   const q = document.body.dataset.q || '';
-  document.querySelectorAll('.hit a.title').forEach(a => a.addEventListener('mousedown', () => {
+  const f = document.querySelector('form.search');
+  const inp = f.querySelector('input[name=q]');
+
+  // modo Buscar não precisa ir na URL
+  f.addEventListener('submit', e => {
+    if (!inp.value.trim()) { e.preventDefault(); inp.focus(); return; }
+    const r = f.querySelector('input[name=ia]:checked');
+    if (r && r.value === '0') f.querySelectorAll('input[name=ia]').forEach(x => x.disabled = true);
+  });
+  f.querySelectorAll('input[name=ia]').forEach(r => r.addEventListener('change', () => {
+    inp.placeholder = r.value === '1' ? 'Faça uma pergunta…' : 'Pesquise ou pergunte…';
+    if (q && inp.value.trim()) f.requestSubmit ? f.requestSubmit() : f.submit();
+  }));
+
+  const clear = document.getElementById('clear');
+  const syncClear = () => { clear.hidden = !inp.value; };
+  inp.addEventListener('input', syncClear);
+  clear.addEventListener('click', () => { inp.value = ''; syncClear(); inp.focus(); });
+
+  // voz (quando o navegador oferece)
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const mic = document.getElementById('mic');
+  if (SR) {
+    mic.hidden = false;
+    let rec = null;
+    mic.addEventListener('click', () => {
+      if (rec) { rec.stop(); return; }
+      rec = new SR(); rec.lang = 'pt-BR'; rec.interimResults = true;
+      mic.classList.add('on'); mic.setAttribute('aria-label', 'Parar de ouvir');
+      rec.onresult = e => { inp.value = Array.from(e.results).map(r => r[0].transcript).join(''); syncClear();
+        if (e.results[e.results.length - 1].isFinal) f.requestSubmit ? f.requestSubmit() : f.submit(); };
+      rec.onend = () => { rec = null; mic.classList.remove('on'); mic.setAttribute('aria-label', 'Falar'); };
+      try { rec.start(); } catch (e) { rec = null; mic.classList.remove('on'); }
+    });
+  }
+
+  // sugestões
+  const box = document.createElement('ul'); box.className = 'sug'; box.setAttribute('role', 'listbox'); f.appendChild(box);
+  let t, sel = -1, items = [];
+  const render = () => {
+    box.innerHTML = '';
+    items.forEach((s, i) => {
+      const li = document.createElement('li'); li.textContent = s; li.setAttribute('role', 'option'); if (i === sel) li.className = 'on';
+      li.addEventListener('mousedown', e => { e.preventDefault(); inp.value = s; f.requestSubmit ? f.requestSubmit() : f.submit(); });
+      box.appendChild(li);
+    });
+    box.style.display = items.length ? 'block' : 'none';
+  };
+  inp.addEventListener('input', () => {
+    clearTimeout(t);
+    const v = inp.value;
+    if (v.trim().length < 2) { items = []; render(); return; }
+    t = setTimeout(async () => {
+      try { const r = await fetch('/api/suggest?q=' + encodeURIComponent(v)); if (inp.value === v) { items = await r.json(); sel = -1; render(); } } catch (e) {}
+    }, 120);
+  });
+  inp.addEventListener('keydown', e => {
+    if (!items.length) return;
+    if (e.key === 'ArrowDown') { sel = (sel + 1) % items.length; render(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { sel = (sel - 1 + items.length) % items.length; render(); e.preventDefault(); }
+    else if (e.key === 'Enter' && sel >= 0) { inp.value = items[sel]; }
+    else if (e.key === 'Escape') { items = []; render(); }
+  });
+  inp.addEventListener('blur', () => setTimeout(() => { items = []; render(); }, 150));
+
+  // buscas recentes: só neste aparelho
+  const KEY = 'kobbo.recent';
+  const norm = s => s.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (q && document.querySelector('.hit')) {
+    const list = store.get(KEY, []).filter(x => norm(x.q) !== norm(q));
+    list.unshift({ q: q, t: Date.now() });
+    store.set(KEY, list.slice(0, 12));
+  }
+  const greet = document.getElementById('greet');
+  if (greet) {
+    const h = new Date().getHours();
+    greet.textContent = h < 5 ? 'Boa noite' : h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
+  }
+  const sec = document.getElementById('recentes');
+  if (sec) {
+    const ago = ms => { const m = Math.round((Date.now() - ms) / 60000);
+      if (m < 1) return 'agora'; if (m < 60) return 'há ' + m + ' min'; const h = Math.round(m / 60);
+      if (h < 24) return 'há ' + h + ' h'; const d = Math.round(h / 24); return d === 1 ? 'ontem' : 'há ' + d + ' dias'; };
+    const draw = () => {
+      const list = store.get(KEY, []);
+      sec.hidden = !list.length;
+      document.getElementById('recent-list').innerHTML = list.map(x =>
+        '<a class="rcard" href="/?q=' + encodeURIComponent(x.q) + '"><span class="rmeta"><span class="dot"></span>' + esc(ago(x.t)) +
+        '</span><span class="rq-t">' + esc(x.q) + '</span></a>').join('');
+    };
+    draw();
+    document.getElementById('clear-recent').addEventListener('click', () => { store.set(KEY, []); draw(); });
+  }
+
+  // compartilhar
+  const share = document.getElementById('share');
+  if (share && navigator.share) {
+    share.hidden = false;
+    share.addEventListener('click', () => navigator.share({ title: q + ' - Kobbo Search', url: location.href }).catch(() => {}));
+  }
+
+  // cliques
+  document.querySelectorAll('a.hit-link').forEach(a => a.addEventListener('mousedown', () => {
     const d = JSON.stringify({ q: q, url: a.href, pos: +a.dataset.pos || 0 });
     try { navigator.sendBeacon('/api/click', new Blob([d], { type: 'application/json' })); } catch (e) {}
   }));
 
+  // resposta com IA
   const ans = document.getElementById('answer');
   if (!ans) return;
   const body = ans.querySelector('.ans-body'), src = ans.querySelector('.ans-src');
+  const host = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return u; } };
   const start = () => {
     const btn = ans.querySelector('.ans-btn'); if (btn) btn.remove();
+    ans.querySelector('.ans-note').hidden = false;
     ans.classList.add('loading'); body.textContent = '';
     let text = '', sources = [];
     const draw = () => {
@@ -486,13 +849,13 @@ const PAGE_JS: &str = r#"
     const es = new EventSource('/api/answer?q=' + encodeURIComponent(q));
     es.addEventListener('sources', e => {
       sources = JSON.parse(e.data); src.innerHTML = '';
-      sources.forEach(s => { const a = document.createElement('a'); a.href = s.url; a.rel = 'noopener'; a.textContent = s.n + '. ' + (s.title || s.url); src.appendChild(a); });
+      sources.forEach(s => { const a = document.createElement('a'); a.href = s.url; a.rel = 'noopener'; a.title = s.title || s.url; a.textContent = s.n + ' · ' + host(s.url); src.appendChild(a); });
     });
     es.addEventListener('delta', e => { text += e.data; draw(); });
     es.addEventListener('done', () => { es.close(); ans.classList.remove('loading'); });
     es.addEventListener('error', e => {
       es.close(); ans.classList.remove('loading');
-      if (e.data) body.textContent = e.data; else if (!text) body.textContent = 'Não foi possível gerar a resposta.';
+      if (e.data) body.textContent = e.data; else if (!text) body.textContent = 'Não foi possível gerar o resumo agora.';
     });
   };
   if (ans.dataset.auto === '1') start(); else ans.querySelector('.ans-btn').addEventListener('click', start);
@@ -540,10 +903,40 @@ mod tests {
             did_you_mean: Some("<img onerror=x>".into()),
             ..Default::default()
         };
-        let html = layout("<script>", &results_html(&r, 1, Some(false)));
+        let ctx = Ctx {
+            ask_enabled: true,
+            ask: false,
+        };
+        let html = layout(
+            "<script>",
+            &results_html(&r, 1, Some(false), &["<b>x</b>".into()]),
+            &ctx,
+        );
         // só o nosso próprio <script> pode existir
         assert_eq!(html.matches("<script>").count(), 1);
         assert!(!html.contains("<img onerror"));
         assert!(html.contains("&lt;script&gt;") && html.contains("ans-btn"));
+        assert!(!html.contains("<b>x</b>") && html.contains("Aprofundar"));
+    }
+
+    #[test]
+    fn home_puts_dock_once_and_badges_are_stable() {
+        let ctx = Ctx {
+            ask_enabled: false,
+            ask: false,
+        };
+        let html = layout("", &home(1234, &[]), &ctx);
+        assert_eq!(html.matches("class=\"dock\"").count(), 1);
+        assert!(!html.contains("<!--dock-->") && html.contains("Dicas de busca"));
+        assert!(!html.contains("name=\"ia\""));
+        assert_eq!(host_badge("www.uol.com.br"), host_badge("uol.com.br"));
+        assert!(host_badge("uol.com.br").contains(">U<"));
+        assert_eq!(url_path("https://a.com/x/y/"), "x › y");
+    }
+
+    #[test]
+    fn static_fonts_are_embedded() {
+        assert!(Static::get("fonts/inter.woff2").is_some());
+        assert!(Static::get("fonts/space-grotesk.woff2").is_some());
     }
 }

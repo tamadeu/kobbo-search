@@ -19,6 +19,7 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && r
 # tudo que o binário embute: schema do ClickHouse, admin compilado e o código
 COPY build.rs ./
 COPY sql ./sql
+COPY static ./static
 COPY --from=ui /ui/dist ./admin-ui/dist
 COPY src ./src
 RUN touch src/main.rs && cargo build --release

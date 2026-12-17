@@ -83,6 +83,23 @@ impl Signals {
         v.into_iter().take(k).map(|(s, _)| s).collect()
     }
 
+    /// Buscas mais feitas (mínimo de 3 ocorrências), para a página inicial.
+    pub fn top(&self, k: usize) -> Vec<String> {
+        let mut found: HashMap<String, (String, u32)> = HashMap::new();
+        for (n, shown, c) in self.t.read().unwrap().popular.iter() {
+            found.insert(n.clone(), (shown.clone(), *c));
+        }
+        for (n, (shown, c)) in self.local.lock().unwrap().iter() {
+            found
+                .entry(n.clone())
+                .and_modify(|e| e.1 += c)
+                .or_insert((shown.clone(), *c));
+        }
+        let mut v: Vec<(String, u32)> = found.into_values().filter(|(_, c)| *c >= 3).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.into_iter().take(k).map(|(s, _)| s).collect()
+    }
+
     /// Multiplicador do score por cliques (1.0 = sem sinal).
     pub fn click_boost(&self, norm_q: &str, url: &str) -> f32 {
         let t = self.t.read().unwrap();
