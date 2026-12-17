@@ -59,6 +59,15 @@ export type Stats = {
   embedded?: number
   embed_queue?: number
   vocab_words?: number
+  backup_enabled?: boolean
+  backup?: {
+    running: boolean
+    last_at: string | null
+    last_ok: boolean | null
+    last_name: string | null
+    last_bytes: number | null
+    last_error: string | null
+  }
   frontier_total?: number
   frontier_ready?: number
   frontier_age_secs?: number

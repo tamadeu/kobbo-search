@@ -434,6 +434,13 @@ impl Store {
         Ok((total, ready))
     }
 
+    /// Checkpoint consistente do banco em `dir` (hardlinks na mesma partição).
+    pub fn checkpoint(&self, dir: &Path) -> Result<()> {
+        self.flush()?;
+        rocksdb::checkpoint::Checkpoint::new(&self.db)?.create_checkpoint(dir)?;
+        Ok(())
+    }
+
     pub fn flush(&self) -> Result<()> {
         for name in ALL_CFS {
             self.db.flush_cf(self.cf(name))?;

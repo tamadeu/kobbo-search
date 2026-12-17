@@ -49,6 +49,33 @@ pub enum Command {
         #[command(flatten)]
         clickhouse: ClickHouseConfig,
     },
+    /// Faz um backup do DATA_DIR no S3 agora (com o crawler PARADO; com ele rodando, use o admin)
+    Backup {
+        #[command(flatten)]
+        storage: StorageConfig,
+        #[command(flatten)]
+        s3: S3Config,
+        #[command(flatten)]
+        backup: BackupConfig,
+    },
+    /// Lista os backups no S3
+    Backups {
+        #[command(flatten)]
+        s3: S3Config,
+    },
+    /// Restaura um backup do S3 no DATA_DIR (com o crawler PARADO)
+    Restore {
+        #[command(flatten)]
+        storage: StorageConfig,
+        #[command(flatten)]
+        s3: S3Config,
+        /// Nome do backup (ex: 20261217T013000Z) ou "latest"
+        #[arg(default_value = "latest")]
+        name: String,
+        /// Move os dados atuais para pre-restore-* em vez de recusar
+        #[arg(long)]
+        force: bool,
+    },
     /// Mostra contadores do estado do crawler
     Stats {
         #[command(flatten)]
@@ -175,6 +202,9 @@ pub struct CrawlConfig {
     pub semantic: SemanticConfig,
 
     #[command(flatten)]
+    pub backup: BackupConfig,
+
+    #[command(flatten)]
     pub llm: LlmConfig,
 
     #[command(flatten)]
@@ -273,4 +303,21 @@ impl LlmConfig {
     pub fn enabled(&self) -> bool {
         self.llm_api_url.as_deref().is_some_and(|u| !u.is_empty())
     }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct BackupConfig {
+    /// Backup automático no S3 a cada N horas (0 = desliga). Requer S3_ENDPOINT
+    #[arg(long, env = "BACKUP_EVERY_HOURS", default_value_t = 24)]
+    pub backup_every_hours: u64,
+    /// Quantos backups completos manter no bucket
+    #[arg(long, env = "BACKUP_KEEP", default_value_t = 7)]
+    pub backup_keep: usize,
+    /// Restaura um backup ao iniciar ("latest" ou um nome). Roda uma vez por backup:
+    /// os dados atuais vão para pre-restore-* e um marcador evita repetir no próximo start
+    #[arg(long, env = "RESTORE_ON_START")]
+    pub restore_on_start: Option<String>,
+    /// Com o DATA_DIR vazio (volume novo), restaura o último backup automaticamente
+    #[arg(long, env = "RESTORE_IF_EMPTY", default_value_t = false, action = clap::ArgAction::Set)]
+    pub restore_if_empty: bool,
 }

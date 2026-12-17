@@ -1,5 +1,6 @@
 mod admin;
 mod answer;
+mod backup;
 mod clickhouse;
 mod config;
 mod crawler;
@@ -9,6 +10,7 @@ mod parse;
 mod query;
 mod rank;
 mod robots;
+mod s3;
 mod server;
 mod signals;
 mod simhash;
@@ -43,8 +45,10 @@ async fn main() -> Result<()> {
             },
         )
         .with_target(false)
+        // logs no stderr: o stdout fica livre para a saída dos comandos (search, backups…)
+        .with_writer(std::io::stderr)
         // sem códigos de cor quando a saída não é um terminal (logs do Docker)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
     let cli = Cli::parse();
@@ -60,6 +64,7 @@ async fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Crawl(cfg) => {
+            restore_on_start(&cfg).await?;
             let crawler = crawler::Crawler::new(cfg)?;
             let stopper = crawler.clone();
             tokio::spawn(async move {
@@ -130,6 +135,53 @@ async fn run(cli: Cli) -> Result<()> {
                 storage.hostrank_path().display()
             );
         }
+        Command::Backup {
+            storage,
+            s3,
+            backup,
+        } => {
+            let store = s3::client(&s3)?.ok_or_else(|| anyhow::anyhow!("S3 não configurado"))?;
+            let src = std::sync::Arc::new(OfflineSnapshot {
+                storage: storage.clone(),
+            });
+            let r = backup::create(src, &storage, &store, backup.backup_keep).await?;
+            println!(
+                "backup {} — {} arquivos, {} MB em {} s",
+                r.name,
+                r.files,
+                r.bytes / 1_048_576,
+                r.secs
+            );
+        }
+        Command::Backups { s3 } => {
+            let store = s3::client(&s3)?.ok_or_else(|| anyhow::anyhow!("S3 não configurado"))?;
+            for (name, m) in backup::list_backups(&store).await?.iter().rev() {
+                match m {
+                    Some(m) => println!(
+                        "{name}  {:>8} MB  {} arquivos  v{}",
+                        m.total_bytes / 1_048_576,
+                        m.files.len(),
+                        m.version
+                    ),
+                    None => println!("{name}  (incompleto)"),
+                }
+            }
+        }
+        Command::Restore {
+            storage,
+            s3,
+            name,
+            force,
+        } => {
+            let store = s3::client(&s3)?.ok_or_else(|| anyhow::anyhow!("S3 não configurado"))?;
+            let m = backup::restore(&storage, &store, &name, force).await?;
+            println!(
+                "restaurado {} ({} arquivos) em {}",
+                m.name,
+                m.files.len(),
+                storage.data_dir.display()
+            );
+        }
         Command::Stats { storage } => {
             let store = store::Store::open(&storage.rocksdb_path())?;
             for (cf, n) in store.stats()? {
@@ -141,6 +193,76 @@ async fn run(cli: Cli) -> Result<()> {
                 total - ready
             );
         }
+    }
+    Ok(())
+}
+
+/// Backup com o crawler parado: abre o banco e o índice direto do disco.
+struct OfflineSnapshot {
+    storage: config::StorageConfig,
+}
+
+impl backup::Snapshot for OfflineSnapshot {
+    fn snapshot_into(&self, dir: &std::path::Path) -> Result<()> {
+        let st = &self.storage;
+        store::Store::open(&st.rocksdb_path())?.checkpoint(&dir.join("rocksdb"))?;
+        if st.index_path().join("meta.json").exists() {
+            backup::copy_tantivy(&st.index_path(), &dir.join("index-v2"))?;
+        }
+        let vec_dir = st.vectors_path();
+        if vec_dir.join("index.usearch").exists() {
+            std::fs::create_dir_all(dir.join("vectors"))?;
+            for f in ["index.usearch", "urls.log"] {
+                if vec_dir.join(f).exists() {
+                    std::fs::copy(vec_dir.join(f), dir.join("vectors").join(f))?;
+                }
+            }
+        }
+        for f in ["vocab.tsv", "hostrank.tsv"] {
+            if st.data_dir.join(f).exists() {
+                std::fs::copy(st.data_dir.join(f), dir.join(f))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RESTORE_ON_START / RESTORE_IF_EMPTY: restaura antes de abrir o banco.
+async fn restore_on_start(cfg: &config::CrawlConfig) -> Result<()> {
+    let b = &cfg.backup;
+    let st = &cfg.storage;
+    let wanted = b.restore_on_start.clone().filter(|s| !s.is_empty());
+    let empty = !backup::has_data(st);
+    if wanted.is_none() && !(b.restore_if_empty && empty) {
+        return Ok(());
+    }
+    let Some(store) = s3::client(&cfg.s3)? else {
+        tracing::warn!("restore pedido, mas o S3 não está configurado");
+        return Ok(());
+    };
+    let which = wanted.clone().unwrap_or_else(|| "latest".into());
+    // marcador: o mesmo RESTORE_ON_START não restaura de novo a cada restart
+    let marker = st
+        .data_dir
+        .join(format!(".restored-{}", which.replace('/', "_")));
+    if wanted.is_some() && marker.exists() {
+        info!(
+            backup = which,
+            "restore já feito antes; ignorando RESTORE_ON_START"
+        );
+        return Ok(());
+    }
+    match backup::restore(st, &store, &which, true).await {
+        Ok(m) => {
+            if wanted.is_some() {
+                let _ = std::fs::write(&marker, &m.name);
+            }
+            info!(backup = m.name, "dados restaurados antes de iniciar");
+        }
+        Err(e) if empty && wanted.is_none() => {
+            info!("nenhum backup para restaurar no volume vazio: {e:#}")
+        }
+        Err(e) => return Err(e),
     }
     Ok(())
 }

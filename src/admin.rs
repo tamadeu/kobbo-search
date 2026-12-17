@@ -380,6 +380,13 @@ async fn action(
         c.enqueue_all_for_embedding()
             .await
             .map(|n| format!("{n} páginas na fila de embeddings."))
+    } else if b.op == "backup" {
+        // roda em segundo plano: pode levar minutos; o painel mostra o andamento
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            let _ = c2.backup_now().await;
+        });
+        Ok("Backup iniciado. O andamento aparece no painel.".into())
     } else {
         tokio::task::spawn_blocking(move || run_action(&c, &b))
             .await

@@ -9,14 +9,10 @@
 
 use anyhow::{Context, Result};
 use flate2::{Compression, write::GzEncoder};
-use object_store::{
-    ObjectStore, ObjectStoreExt, WriteMultipart, aws::AmazonS3Builder, path::Path as ObjPath,
-};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tokio::io::AsyncReadExt;
+use std::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::config::S3Config;
@@ -257,34 +253,12 @@ fn write_member(f: &mut OpenFile, header: &str, block: &[u8]) -> Result<()> {
 
 #[derive(Clone)]
 struct Uploader {
-    store: Arc<dyn ObjectStore>,
+    store: crate::s3::Store,
 }
 
 impl Uploader {
     fn from_config(c: &S3Config) -> Result<Option<Self>> {
-        let Some(endpoint) = c.s3_endpoint.as_deref().filter(|e| !e.is_empty()) else {
-            return Ok(None);
-        };
-        let (Some(key), Some(secret)) = (
-            c.s3_access_key.clone().filter(|k| !k.is_empty()),
-            c.s3_secret_key.clone().filter(|k| !k.is_empty()),
-        ) else {
-            warn!("S3_ENDPOINT definido mas S3_ACCESS_KEY/S3_SECRET_KEY vazios: upload desativado");
-            return Ok(None);
-        };
-        let s3 = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_bucket_name(&c.s3_bucket)
-            .with_region(&c.s3_region)
-            .with_access_key_id(key)
-            .with_secret_access_key(secret)
-            .with_virtual_hosted_style_request(false)
-            .with_allow_http(endpoint.starts_with("http://"))
-            .build()
-            .context("configurando cliente S3")?;
-        Ok(Some(Self {
-            store: Arc::new(s3),
-        }))
+        Ok(crate::s3::client(c)?.map(|store| Self { store }))
     }
 
     async fn upload_and_delete(&self, path: &Path) -> Result<()> {
@@ -294,26 +268,8 @@ impl Uploader {
             .context("nome inválido")?;
         // kobbo-YYYYMMDDHHMMSS-xxxx.warc.gz -> warc/YYYY/MM/DD/<nome>
         let ts = name.get(6..14).unwrap_or("00000000");
-        let key = ObjPath::from(format!(
-            "warc/{}/{}/{}/{name}",
-            &ts[..4],
-            &ts[4..6],
-            &ts[6..8]
-        ));
-
-        let upload = self.store.put_multipart(&key).await?;
-        let mut writer = WriteMultipart::new_with_chunk_size(upload, 16 * 1024 * 1024);
-        let mut file = tokio::fs::File::open(path).await?;
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            writer.wait_for_capacity(4).await?;
-            writer.write(&buf[..n]);
-        }
-        writer.finish().await?;
+        let key = format!("warc/{}/{}/{}/{name}", &ts[..4], &ts[4..6], &ts[6..8]);
+        crate::s3::upload_file(&self.store, &key, path).await?;
         tokio::fs::remove_file(path).await?;
         info!(%key, "WARC enviado ao S3");
         Ok(())

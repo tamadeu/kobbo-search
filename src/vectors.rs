@@ -143,6 +143,22 @@ impl VectorIndex {
             .collect())
     }
 
+    /// Cópia consistente (índice + urls.log) em `dir`, para backup.
+    pub fn save_copy(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        self.log.lock().unwrap().flush()?;
+        let index = self.index.read().unwrap(); // segura escritas durante a cópia
+        index
+            .save(
+                dir.join("index.usearch")
+                    .to_str()
+                    .context("caminho inválido")?,
+            )
+            .map_err(|e| anyhow::anyhow!("salvando cópia do índice vetorial: {e}"))?;
+        fs::copy(self.dir.join("urls.log"), dir.join("urls.log"))?;
+        Ok(())
+    }
+
     /// Grava o índice no disco (atômico: arquivo temporário + rename).
     pub fn save(&self) -> Result<bool> {
         if !self.dirty.swap(false, Ordering::Relaxed) {

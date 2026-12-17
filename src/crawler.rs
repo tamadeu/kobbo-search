@@ -54,6 +54,19 @@ pub struct Crawler {
     pub signals: Arc<Signals>,
     embedded: AtomicU64,
     search: OnceLock<Arc<SearchService>>,
+    backup_status: RwLock<BackupStatus>,
+    s3: Option<crate::s3::Store>,
+}
+
+/// Situação do último backup, para o painel.
+#[derive(Clone, Default, Serialize)]
+pub struct BackupStatus {
+    pub running: bool,
+    pub last_at: Option<String>,
+    pub last_ok: Option<bool>,
+    pub last_name: Option<String>,
+    pub last_bytes: Option<u64>,
+    pub last_error: Option<String>,
 }
 
 const RECENT_MAX: usize = 300;
@@ -97,6 +110,8 @@ pub struct CrawlerStats {
     pub embedded: u64,
     pub embed_queue: u64,
     pub vocab_words: usize,
+    pub backup: BackupStatus,
+    pub backup_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -159,6 +174,7 @@ impl Crawler {
         let ch = ClickHouse::start(&cfg.clickhouse, http.clone());
         let robots = RobotsCache::new(cfg.robots_agent.clone());
         let semantic_on = cfg.semantic.semantic;
+        let s3 = crate::s3::client(&cfg.s3).unwrap_or(None);
         let vocab_path = cfg.storage.vocab_path();
         let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
         let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
@@ -197,6 +213,8 @@ impl Crawler {
             signals: Arc::new(Signals::default()),
             embedded: AtomicU64::new(0),
             search: OnceLock::new(),
+            backup_status: RwLock::new(BackupStatus::default()),
+            s3,
         }))
     }
 
@@ -332,6 +350,60 @@ impl Crawler {
         }
     }
 
+    // ---------- backup ----------
+
+    /// Faz um backup agora (um por vez).
+    pub async fn backup_now(self: &Arc<Self>) -> anyhow::Result<crate::backup::BackupReport> {
+        let Some(store) = self.s3.clone() else {
+            anyhow::bail!("S3 não configurado (S3_ENDPOINT e chaves)")
+        };
+        {
+            let mut st = self.backup_status.write().unwrap();
+            anyhow::ensure!(!st.running, "já existe um backup em andamento");
+            st.running = true;
+        }
+        let res = crate::backup::create(
+            self.clone(),
+            &self.cfg.storage,
+            &store,
+            self.cfg.backup.backup_keep,
+        )
+        .await;
+        let mut st = self.backup_status.write().unwrap();
+        st.running = false;
+        st.last_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        match &res {
+            Ok(r) => {
+                st.last_ok = Some(true);
+                st.last_name = Some(r.name.clone());
+                st.last_bytes = Some(r.bytes);
+                st.last_error = None;
+            }
+            Err(e) => {
+                st.last_ok = Some(false);
+                st.last_error = Some(format!("{e:#}"));
+                warn!("backup falhou: {e:#}");
+            }
+        }
+        res
+    }
+
+    fn spawn_backups(self: &Arc<Self>) {
+        let hours = self.cfg.backup.backup_every_hours;
+        if hours == 0 || self.s3.is_none() {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            // primeiro backup 30 min depois de subir (dá tempo de estabilizar)
+            tokio::time::sleep(Duration::from_secs(1800)).await;
+            loop {
+                let _ = me.backup_now().await;
+                tokio::time::sleep(Duration::from_secs(hours * 3600)).await;
+            }
+        });
+    }
+
     // ---------- controles usados pela área admin ----------
 
     pub fn stats(&self, index_docs: u64) -> CrawlerStats {
@@ -365,6 +437,8 @@ impl Crawler {
             embedded: self.embedded.load(Ordering::Relaxed),
             embed_queue: self.store.embed_queue_len(),
             vocab_words: self.vocab.len(),
+            backup: self.backup_status.read().unwrap().clone(),
+            backup_enabled: self.s3.is_some(),
         }
     }
 
@@ -570,6 +644,7 @@ impl Crawler {
         }
 
         self.spawn_frontier_counter();
+        self.spawn_backups();
 
         // serviço de busca (usado pela API e para popular vocabulário/vetores)
         let svc = Arc::new(SearchService::open(
@@ -1133,5 +1208,25 @@ mod tests {
     fn header_charset_wins() {
         let body = [0x63, 0xe9, 0x75]; // "céu" em latin1
         assert_eq!(decode_html(&body, "text/html; charset=ISO-8859-1"), "céu");
+    }
+}
+
+impl crate::backup::Snapshot for Crawler {
+    fn snapshot_into(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+        let storage = &self.cfg.storage;
+        self.store.checkpoint(&dir.join("rocksdb"))?;
+        self.indexer.commit()?;
+        crate::backup::copy_tantivy(&storage.index_path(), &dir.join("index-v2"))?;
+        if let Some(sem) = self.semantic.get() {
+            sem.vectors.save_copy(&dir.join("vectors"))?;
+        }
+        self.vocab.save();
+        for f in ["vocab.tsv", "hostrank.tsv"] {
+            let p = storage.data_dir.join(f);
+            if p.exists() {
+                std::fs::copy(&p, dir.join(f))?;
+            }
+        }
+        Ok(())
     }
 }

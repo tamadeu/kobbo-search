@@ -11,6 +11,7 @@ import {
   Database,
   FileArchive,
   Gauge,
+  HardDriveUpload,
   Layers,
   Loader2,
   MoreHorizontal,
@@ -141,6 +142,9 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
             <DropdownMenuItem disabled={!semanticReady} onSelect={() => run("reembed")}>
               <Sparkles /> Gerar embeddings de tudo
             </DropdownMenuItem>
+            <DropdownMenuItem disabled={!s?.backup_enabled || s?.backup?.running} onSelect={() => run("backup")}>
+              <HardDriveUpload /> Fazer backup agora
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
         {s?.paused ? (
@@ -242,7 +246,8 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-3">
+        <div className="grid gap-4 lg:col-span-3">
+        <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Brain className="size-4" /> Busca semântica
@@ -282,6 +287,8 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
             </div>
           </CardContent>
         </Card>
+        <BackupCard s={s} onRun={() => run("backup")} busy={busy} />
+        </div>
       </div>
 
       <div className="mt-4 grid gap-4 md:grid-cols-2">
@@ -381,5 +388,54 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         </Card>
       </div>
     </>
+  )
+}
+
+function BackupCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: boolean }) {
+  const b = s?.backup
+  const when = b?.last_at
+    ? new Date(b.last_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : null
+  return (
+    <Card className="gap-3 py-5">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <HardDriveUpload className="size-4" /> Backup
+        </CardTitle>
+        <CardDescription>
+          {s?.backup_enabled ? "Cópia diária do /data no RustFS, últimos 7 mantidos" : "Desligado: configure o S3 (RustFS)"}
+        </CardDescription>
+        <CardAction>
+          {b?.running ? (
+            <Badge variant="secondary">
+              <Loader2 className="animate-spin" /> em andamento
+            </Badge>
+          ) : b?.last_ok === true ? (
+            <Badge variant="success">ok</Badge>
+          ) : b?.last_ok === false ? (
+            <Badge variant="destructive">falhou</Badge>
+          ) : (
+            <Badge variant="secondary">nenhum ainda</Badge>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="flex flex-wrap items-center justify-between gap-3 text-sm">
+        <div className="text-muted-foreground min-w-0">
+          {b?.last_ok === false && b.last_error ? (
+            <span className="text-destructive line-clamp-2 break-words">{b.last_error}</span>
+          ) : when ? (
+            <>
+              Último: <span className="text-foreground">{when}</span>
+              {b?.last_bytes != null && <> · {fmtBytes(b.last_bytes)}</>}
+            </>
+          ) : (
+            "O primeiro roda 30 min depois de o serviço subir."
+          )}
+        </div>
+        <Button variant="outline" size="sm" disabled={!s?.backup_enabled || b?.running || busy} onClick={onRun}>
+          Fazer agora
+        </Button>
+      </CardContent>
+    </Card>
   )
 }
