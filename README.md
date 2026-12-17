@@ -152,6 +152,12 @@ entidade conhecida: "Paraná", "quem foi Santos Dumont", "Curitiba".
   padrão da Wikimedia), sempre com autor e licença. O navegador busca a imagem no nosso
   servidor, que guarda uma cópia em `/data/entities/images`. Imagem sem licença conhecida
   não aparece.
+- **Ficha por tipo:** pessoa (nascimento e morte com local, idade, ocupação, formação),
+  lugar (capital, população, área, densidade), organização (fundação, sede, setor,
+  funcionários) e obra (autoria, lançamento, gênero). O tipo é deduzido dos dados.
+- **Veja também:** entidades do mesmo grupo, das mais conhecidas para as menos (outros
+  estados do Brasil, aviadores brasileiros, empresas do mesmo setor, livros do mesmo autor).
+  Bases importadas antes desta versão precisam ser reimportadas para ter essa seção.
 - **Nome ambíguo:** escolhe a entidade mais conhecida (rótulo exato pesa mais que apelido) e
   lista as outras em "Também pode ser" (`?e=Q…` força uma delas).
 - **Buscas com operadores** (`site:`, aspas, `-palavra`) não mostram ficha.

@@ -183,20 +183,14 @@ async fn run(cli: Cli) -> Result<()> {
                                 "\nFicha: {} ({}) — {}",
                                 l.entity.label, l.entity.id, l.entity.desc
                             );
-                            for f in &l.entity.facts {
-                                let label = entities::FACTS
-                                    .iter()
-                                    .find(|(p, _)| *p == f.p)
-                                    .map(|(_, l)| *l)
-                                    .unwrap_or("?");
-                                let vals: Vec<String> = f
-                                    .v
-                                    .iter()
-                                    .filter_map(|v| entities::format_val(&db, v).map(|s| s.text))
-                                    .collect();
-                                if !vals.is_empty() {
-                                    println!("  {label}: {}", vals.join(", "));
-                                }
+                            println!("  tipo: {}", l.entity.kind().as_str());
+                            for row in entities::rows(&db, &l.entity, 8) {
+                                let txt: Vec<String> =
+                                    row.parts.iter().map(|p| p.text.clone()).collect();
+                                println!("  {}: {}", row.label, txt.join(row.sep));
+                            }
+                            for r in db.related(&l.entity, 4) {
+                                println!("  veja também: {} — {}", r.label, r.desc);
                             }
                         }
                         None => println!("\nSem ficha para essa busca."),

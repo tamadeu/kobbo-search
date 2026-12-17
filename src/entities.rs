@@ -29,7 +29,8 @@ const CF_NAMES: &str = "names";
 const CF_LABELS: &str = "labels";
 const CF_WIKI: &str = "wiki";
 const CF_META: &str = "meta";
-const ALL_CFS: [&str; 5] = [CF_ENT, CF_NAMES, CF_LABELS, CF_WIKI, CF_META];
+const CF_GROUPS: &str = "groups";
+const ALL_CFS: [&str; 6] = [CF_ENT, CF_NAMES, CF_LABELS, CF_WIKI, CF_META, CF_GROUPS];
 
 /// Resumos da Wikipedia valem 30 dias no cache.
 const WIKI_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -66,6 +67,12 @@ pub const FACTS: &[(&str, &str)] = &[
     ("P136", "Gênero"),
     ("P2043", "Comprimento"),
     ("P2048", "Altura"),
+    ("P26", "Cônjuge"),
+    ("P69", "Formação"),
+    ("P166", "Prêmios"),
+    ("P749", "Controladora"),
+    ("P495", "País de origem"),
+    ("P407", "Idioma"),
 ];
 /// Até quantos valores de um mesmo fato guardar (ex: ocupações).
 const MAX_VALUES: usize = 3;
@@ -996,7 +1003,12 @@ impl Entities {
         };
 
         let finder = memchr::memmem::Finder::new(b"\"ptwiki\"");
-        let (ent, names, labels) = (edb.cf(CF_ENT), edb.cf(CF_NAMES), edb.cf(CF_LABELS));
+        let (ent, names, labels, groups) = (
+            edb.cf(CF_ENT),
+            edb.cf(CF_NAMES),
+            edb.cf(CF_LABELS),
+            edb.cf(CF_GROUPS),
+        );
         let mut batch = WriteBatch::default();
         let mut kept_ids: HashSet<String> = HashSet::new();
         let mut refs: HashSet<String> = HashSet::new();
@@ -1036,6 +1048,9 @@ impl Entities {
             add_name(title_base(&e.title), NameKind::Title);
             add_name(&e.label, NameKind::Label);
             batch.put_cf(labels, &e.id, e.label.as_bytes());
+            if let Some(g) = e.group_key() {
+                batch.put_cf(groups, group_entry(&g, e.sitelinks, &e.id), []);
+            }
             batch.put_cf(ent, &e.id, serde_json::to_vec(&e)?);
             kept_ids.insert(e.id);
             if batch.len() >= 20_000 {
@@ -1068,7 +1083,7 @@ impl Entities {
         ] {
             edb.db.put_cf(edb.cf(CF_META), k, v)?;
         }
-        for cf in [CF_ENT, CF_NAMES, CF_LABELS] {
+        for cf in [CF_ENT, CF_NAMES, CF_LABELS, CF_GROUPS] {
             edb.db
                 .compact_range_cf(edb.cf(cf), None::<&[u8]>, None::<&[u8]>);
         }
@@ -1417,6 +1432,303 @@ impl Entities {
     }
 }
 
+// ---------------------------------------------------------------- tipos e modelos da ficha
+
+/// Tipo da entidade, deduzido dos dados (o P31 do Wikidata é específico demais:
+/// "unidade federativa do Brasil", "município do Brasil"…).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Person,
+    Work,
+    Organization,
+    Place,
+    Other,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Person => "pessoa",
+            Kind::Work => "obra",
+            Kind::Organization => "organização",
+            Kind::Place => "lugar",
+            Kind::Other => "outro",
+        }
+    }
+}
+
+/// Ordem dos fatos em cada tipo de ficha. "+" marca campos compostos.
+const PERSON_ROWS: &[&str] = &[
+    "+birth", "+death", "+age", "P27", "P106", "P69", "P26", "P166",
+];
+const PLACE_ROWS: &[&str] = &[
+    "P36", "P17", "P131", "P1082", "P2046", "+density", "P2044", "P6", "P35", "P37", "P38", "P571",
+];
+const ORG_ROWS: &[&str] = &[
+    "P571", "P112", "P159", "P169", "P749", "P452", "P1128", "P17",
+];
+const WORK_ROWS: &[&str] = &["P50", "P57", "P86", "P175", "P577", "P136", "P495", "P407"];
+
+/// Uma linha da ficha: rótulo e partes (texto e, se houver, link para outra ficha).
+pub struct Row {
+    pub label: &'static str,
+    pub parts: Vec<Shown>,
+    /// separador entre as partes (", " para listas, " · " para data e local)
+    pub sep: &'static str,
+}
+
+fn has(e: &Entity, p: &str) -> bool {
+    e.facts.iter().any(|f| f.p == p)
+}
+
+pub fn fact<'a>(e: &'a Entity, p: &str) -> Option<&'a [Val]> {
+    e.facts.iter().find(|f| f.p == p).map(|f| f.v.as_slice())
+}
+
+fn first_item(e: &Entity, p: &str) -> Option<String> {
+    fact(e, p)?.iter().find_map(|v| match v {
+        Val::Item { id } => Some(id.clone()),
+        _ => None,
+    })
+}
+
+fn first_qty(e: &Entity, p: &str) -> Option<f64> {
+    fact(e, p)?.iter().find_map(|v| match v {
+        Val::Qty { n, .. } => Some(*n),
+        _ => None,
+    })
+}
+
+/// Data completa (ano, mês, dia) de um fato de tempo com precisão de dia.
+fn full_date(e: &Entity, p: &str) -> Option<(i32, u32, u32)> {
+    fact(e, p)?.iter().find_map(|v| match v {
+        Val::Time { t, p } if *p >= 11 => {
+            let y = year_of(t)?;
+            let mut it = t.trim_start_matches(['+', '-']).split(['-', 'T']).skip(1);
+            Some((y, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        }
+        _ => None,
+    })
+}
+
+fn years_between(a: (i32, u32, u32), b: (i32, u32, u32)) -> i32 {
+    let mut y = b.0 - a.0;
+    if (b.1, b.2) < (a.1, a.2) {
+        y -= 1;
+    }
+    y
+}
+
+impl Entity {
+    pub fn kind(&self) -> Kind {
+        if self.types.iter().any(|t| t == "Q5") {
+            Kind::Person
+        } else if ["P50", "P57", "P86", "P175", "P577"]
+            .iter()
+            .any(|p| has(self, p))
+        {
+            Kind::Work
+        } else if ["P112", "P159", "P169", "P452", "P1128", "P749"]
+            .iter()
+            .any(|p| has(self, p))
+        {
+            Kind::Organization
+        } else if self.coord.is_some()
+            || ["P1082", "P2046", "P36", "P131"]
+                .iter()
+                .any(|p| has(self, p))
+        {
+            Kind::Place
+        } else {
+            Kind::Other
+        }
+    }
+
+    /// Grupo de entidades parecidas, para o "Veja também" (estados do Brasil,
+    /// aviadores brasileiros, empresas do mesmo setor, livros do mesmo autor…).
+    pub fn group_key(&self) -> Option<String> {
+        let t = self.types.first();
+        let k = match self.kind() {
+            Kind::Person => format!(
+                "p|{}|{}",
+                first_item(self, "P106")?,
+                first_item(self, "P27").unwrap_or_default()
+            ),
+            Kind::Place => format!(
+                "l|{}|{}",
+                t?,
+                first_item(self, "P131").or_else(|| first_item(self, "P17"))?
+            ),
+            Kind::Organization => format!(
+                "o|{}|{}",
+                t?,
+                first_item(self, "P452").or_else(|| first_item(self, "P17"))?
+            ),
+            Kind::Work => format!(
+                "w|{}|{}",
+                t?,
+                ["P50", "P57", "P175", "P86", "P136"]
+                    .iter()
+                    .find_map(|p| first_item(self, p))?
+            ),
+            Kind::Other => format!("x|{}|{}", t?, first_item(self, "P17")?),
+        };
+        Some(k)
+    }
+}
+
+fn label_of(p: &str) -> &'static str {
+    FACTS
+        .iter()
+        .find(|(q, _)| *q == p)
+        .map(|(_, l)| *l)
+        .unwrap_or("")
+}
+
+/// Linhas da ficha no modelo do tipo da entidade (no máximo `max`).
+pub fn rows(db: &EntityDb, e: &Entity, max: usize) -> Vec<Row> {
+    let today = {
+        use chrono::Datelike;
+        let d = chrono::Utc::now().date_naive();
+        (d.year(), d.month(), d.day())
+    };
+    let template: Vec<&str> = match e.kind() {
+        Kind::Person => PERSON_ROWS.to_vec(),
+        Kind::Place => PLACE_ROWS.to_vec(),
+        Kind::Organization => ORG_ROWS.to_vec(),
+        Kind::Work => WORK_ROWS.to_vec(),
+        Kind::Other => FACTS.iter().map(|(p, _)| *p).collect(),
+    };
+    let plain = |p: &str| -> Vec<Shown> {
+        fact(e, p)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|v| format_val(db, v))
+            .collect()
+    };
+    let birth = full_date(e, "P569");
+    let death = full_date(e, "P570");
+    let mut out = Vec::new();
+    for key in template {
+        if out.len() >= max {
+            break;
+        }
+        let row = match key {
+            "+birth" | "+death" => {
+                let (date_p, place_p, label) = if key == "+birth" {
+                    ("P569", "P19", "Nascimento")
+                } else {
+                    ("P570", "P20", "Morte")
+                };
+                let mut parts = plain(date_p);
+                parts.truncate(1);
+                if key == "+death" {
+                    if let (Some(b), Some(d), Some(first)) = (birth, death, parts.first_mut()) {
+                        first.text = format!("{} ({} anos)", first.text, years_between(b, d));
+                    }
+                }
+                let mut place = plain(place_p);
+                place.truncate(1);
+                parts.extend(place);
+                Row {
+                    label,
+                    parts,
+                    sep: " · ",
+                }
+            }
+            "+age" => {
+                let (Some(b), None) = (birth, fact(e, "P570")) else {
+                    continue;
+                };
+                let age = years_between(b, today);
+                if !(0..=120).contains(&age) {
+                    continue;
+                }
+                Row {
+                    label: "Idade",
+                    parts: vec![Shown {
+                        text: format!("{age} anos"),
+                        link: None,
+                    }],
+                    sep: "",
+                }
+            }
+            "+density" => {
+                let (Some(pop), Some(area)) = (first_qty(e, "P1082"), first_qty(e, "P2046")) else {
+                    continue;
+                };
+                // a área só conta se estiver em km² (ou hectare, convertido)
+                let km2 = match fact(e, "P2046").and_then(|v| v.first()) {
+                    Some(Val::Qty { unit: Some(u), .. }) if u == "Q712226" => area,
+                    Some(Val::Qty { unit: Some(u), .. }) if u == "Q35852" => area / 100.0,
+                    _ => continue,
+                };
+                if km2 <= 0.0 {
+                    continue;
+                }
+                Row {
+                    label: "Densidade",
+                    parts: vec![Shown {
+                        text: format!("{} hab./km²", format_number(pop / km2)),
+                        link: None,
+                    }],
+                    sep: "",
+                }
+            }
+            p => Row {
+                label: label_of(p),
+                parts: plain(p),
+                sep: ", ",
+            },
+        };
+        if !row.parts.is_empty() && !row.label.is_empty() {
+            out.push(row);
+        }
+    }
+    out
+}
+
+impl EntityDb {
+    /// Entidades do mesmo grupo, das mais conhecidas para as menos.
+    pub fn related(&self, e: &Entity, n: usize) -> Vec<Entity> {
+        let Some(g) = e.group_key() else {
+            return vec![];
+        };
+        let Some(cf) = self.db.cf_handle(CF_GROUPS) else {
+            return vec![];
+        };
+        let mut prefix = g.into_bytes();
+        prefix.push(0);
+        let mut out = Vec::new();
+        let it = self
+            .db
+            .iterator_cf(cf, IteratorMode::From(&prefix, Direction::Forward));
+        for item in it.take(n + 20) {
+            let Ok((k, _)) = item else { break };
+            if !k.starts_with(&prefix) || out.len() >= n {
+                break;
+            }
+            let id = String::from_utf8_lossy(&k[prefix.len() + 4..]).into_owned();
+            if id == e.id {
+                continue;
+            }
+            if let Some(x) = self.get(&id) {
+                out.push(x);
+            }
+        }
+        out
+    }
+}
+
+/// Chave do índice de grupos: grupo, 0, popularidade invertida (mais conhecidas primeiro), id.
+fn group_entry(group: &str, sitelinks: u32, id: &str) -> Vec<u8> {
+    let mut k = group.as_bytes().to_vec();
+    k.push(0);
+    k.extend_from_slice(&(u32::MAX - sitelinks).to_be_bytes());
+    k.extend_from_slice(id.as_bytes());
+    k
+}
+
 // ---------------------------------------------------------------- formatação
 
 const MONTHS: [&str; 12] = [
@@ -1636,6 +1948,152 @@ mod tests {
         );
         assert_eq!(image_cache_name("A.jpg"), image_cache_name("A.jpg"));
         assert_ne!(image_cache_name("A.jpg"), image_cache_name("B.jpg"));
+    }
+
+    fn mk(id: &str, sitelinks: u32, types: &[&str], facts: Vec<(&str, Vec<Val>)>) -> Entity {
+        Entity {
+            id: id.into(),
+            label: id.into(),
+            desc: String::new(),
+            title: id.into(),
+            sitelinks,
+            types: types.iter().map(|t| t.to_string()).collect(),
+            facts: facts
+                .into_iter()
+                .map(|(p, v)| Fact { p: p.into(), v })
+                .collect(),
+            website: None,
+            coord: None,
+            image: None,
+        }
+    }
+    fn item(id: &str) -> Val {
+        Val::Item { id: id.into() }
+    }
+    fn day(t: &str) -> Val {
+        Val::Time { t: t.into(), p: 11 }
+    }
+
+    #[test]
+    fn kinds_templates_and_related() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EntityDb {
+            db: open_db(dir.path()).unwrap(),
+            generation: "t".into(),
+        };
+        let sd = mk(
+            "Q47293",
+            70,
+            &["Q5"],
+            vec![
+                ("P569", vec![day("+1873-07-20T00:00:00Z")]),
+                ("P19", vec![item("Q1797212")]),
+                ("P570", vec![day("+1932-07-23T00:00:00Z")]),
+                ("P106", vec![item("Q2095549")]),
+                ("P27", vec![item("Q155")]),
+            ],
+        );
+        let pr = mk(
+            "Q15499",
+            120,
+            &["Q485258"],
+            vec![
+                ("P131", vec![item("Q190475")]),
+                (
+                    "P1082",
+                    vec![Val::Qty {
+                        n: 11444380.0,
+                        unit: None,
+                        year: Some(2022),
+                    }],
+                ),
+                (
+                    "P2046",
+                    vec![Val::Qty {
+                        n: 199298.0,
+                        unit: Some("Q712226".into()),
+                        year: None,
+                    }],
+                ),
+            ],
+        );
+        let sc = mk(
+            "Q41115",
+            110,
+            &["Q485258"],
+            vec![("P131", vec![item("Q190475")])],
+        );
+        let rs = mk(
+            "Q40030",
+            115,
+            &["Q485258"],
+            vec![("P131", vec![item("Q190475")])],
+        );
+        let book = mk(
+            "Q1",
+            5,
+            &["Q7725634"],
+            vec![
+                ("P50", vec![item("Q2")]),
+                ("P577", vec![day("+1899-01-01T00:00:00Z")]),
+            ],
+        );
+        let org = mk("Q3", 5, &["Q4830453"], vec![("P159", vec![item("Q4361")])]);
+        assert_eq!(sd.kind(), Kind::Person);
+        assert_eq!(pr.kind(), Kind::Place);
+        assert_eq!(book.kind(), Kind::Work);
+        assert_eq!(org.kind(), Kind::Organization);
+        assert_eq!(sd.group_key().unwrap(), "p|Q2095549|Q155");
+        assert_eq!(pr.group_key().unwrap(), "l|Q485258|Q190475");
+
+        let (ent, lab, grp) = (db.cf(CF_ENT), db.cf(CF_LABELS), db.cf(CF_GROUPS));
+        for e in [&sd, &pr, &sc, &rs] {
+            db.db
+                .put_cf(ent, &e.id, serde_json::to_vec(e).unwrap())
+                .unwrap();
+            db.db
+                .put_cf(
+                    grp,
+                    group_entry(&e.group_key().unwrap(), e.sitelinks, &e.id),
+                    [],
+                )
+                .unwrap();
+        }
+        db.db.put_cf(lab, "Q1797212", "Palmira").unwrap();
+
+        // pessoa: data e local juntos, idade ao morrer, sem "Idade" (já morreu)
+        let r = rows(&db, &sd, 8);
+        let txt = |r: &Row| {
+            r.parts
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(r.sep)
+        };
+        assert_eq!(r[0].label, "Nascimento");
+        assert_eq!(txt(&r[0]), "20 de julho de 1873 · Palmira");
+        assert_eq!(txt(&r[1]), "23 de julho de 1932 (59 anos)");
+        assert!(r.iter().all(|x| x.label != "Idade"));
+        // lugar: densidade calculada
+        let r = rows(&db, &pr, 8);
+        let dens = r
+            .iter()
+            .find(|x| x.label == "Densidade")
+            .expect("densidade");
+        assert_eq!(txt(dens), "57,4 hab./km²");
+        // pessoa viva ganha idade
+        let vivo = mk(
+            "Q9",
+            5,
+            &["Q5"],
+            vec![("P569", vec![day("+2000-01-01T00:00:00Z")])],
+        );
+        assert!(rows(&db, &vivo, 8).iter().any(|x| x.label == "Idade"));
+
+        // veja também: mesmo grupo, mais conhecidas primeiro, sem a própria
+        let rel: Vec<String> = db.related(&pr, 4).into_iter().map(|e| e.id).collect();
+        assert_eq!(rel, vec!["Q40030", "Q41115"]);
+        assert!(db.related(&sd, 4).is_empty());
     }
 
     #[test]

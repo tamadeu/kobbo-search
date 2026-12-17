@@ -650,7 +650,7 @@ fn results_html(
 
 /// Ficha da entidade (coluna da direita no desktop, topo no celular).
 fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -> Option<String> {
-    use crate::entities::{FACTS, Val, format_val};
+    use crate::entities::Val;
     let db = ents.db()?;
     let norm = crate::entities::entity_query(q)?;
     let l = db.link(&norm, forced)?;
@@ -658,42 +658,48 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
     let qenc = url_encode(q);
 
     let mut rows = String::new();
-    let mut shown = 0;
-    let mut area = None;
-    for f in &e.facts {
-        if shown >= 8 {
-            break;
-        }
-        let Some((_, label)) = FACTS.iter().find(|(p, _)| *p == f.p) else {
-            continue;
-        };
-        if f.p == "P2046" {
-            if let Some(Val::Qty { n, .. }) = f.v.first() {
-                area = Some(*n);
-            }
-        }
-        let vals: Vec<String> =
-            f.v.iter()
-                .filter_map(|v| format_val(&db, v))
-                .map(|s| match s.link {
-                    Some(id) => format!(
-                        r#"<a href="/?q={}&e={}">{}</a>"#,
-                        url_encode(&s.text),
-                        html_escape(&id),
-                        html_escape(&s.text)
-                    ),
-                    None => html_escape(&s.text),
-                })
-                .collect();
-        if vals.is_empty() {
-            continue;
-        }
+    for row in crate::entities::rows(&db, e, 8) {
+        let parts: Vec<String> = row
+            .parts
+            .iter()
+            .map(|s| match &s.link {
+                Some(id) => format!(
+                    r#"<a href="/?q={}&e={}">{}</a>"#,
+                    url_encode(&s.text),
+                    html_escape(id),
+                    html_escape(&s.text)
+                ),
+                None => html_escape(&s.text),
+            })
+            .collect();
         rows.push_str(&format!(
-            r#"<div class="kp-row"><dt>{label}</dt><dd>{}</dd></div>"#,
-            vals.join(", ")
+            r#"<div class="kp-row"><dt>{}</dt><dd>{}</dd></div>"#,
+            row.label,
+            parts.join(row.sep)
         ));
-        shown += 1;
     }
+    let area = crate::entities::fact(e, "P2046").and_then(|v| match v.first() {
+        Some(Val::Qty { n, .. }) => Some(*n),
+        _ => None,
+    });
+
+    let related: String = db
+        .related(e, 4)
+        .iter()
+        .map(|r| {
+            format!(
+                r#"<a class="kp-rel" href="/?q={}&e={}"><span class="kp-rel-t">{}</span>{}</a>"#,
+                url_encode(&r.label),
+                html_escape(&r.id),
+                html_escape(&r.label),
+                if r.desc.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<small>{}</small>"#, html_escape(&r.desc))
+                }
+            )
+        })
+        .collect();
 
     let mut links = String::new();
     if let Some(site) = &e.website {
@@ -748,6 +754,7 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
   {facts}
   {links}
   {others}
+  {related}
   <p class="kp-src">Dados: <a href="https://www.wikidata.org/wiki/{id}" rel="noopener">Wikidata</a> · texto: Wikipedia (CC BY-SA)</p>
 </section>"#,
         figure = figure_html(e),
@@ -768,6 +775,13 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
             String::new()
         } else {
             format!(r#"<div class="kp-links">{links}</div>"#)
+        },
+        related = if related.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="kp-related"><h3 class="kp-sub">Veja também</h3><div class="kp-rel-grid">{related}</div></div>"#
+            )
         },
         others = if others.is_empty() {
             String::new()
@@ -958,6 +972,13 @@ const PAGE_CSS: &str = r#"
 .kp-others{display:flex;flex-direction:column;gap:6px}.kp-others .hint{margin:0}
 .kp-other{display:flex;flex-direction:column;padding:9px 12px;border-radius:12px;border:1px solid var(--line);font-size:14px}
 .kp-other small{color:var(--muted);font-size:12px}
+.kp-related{display:flex;flex-direction:column;gap:8px}
+.kp-sub{margin:4px 0 0;font-size:14px;font-weight:600}
+.kp-rel-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.kp-rel{display:flex;flex-direction:column;gap:2px;min-width:0;padding:10px 12px;border-radius:12px;background:var(--chip)}
+.kp-rel:hover{background:var(--sel)}
+.kp-rel-t{font-size:14px;font-weight:500;overflow-wrap:anywhere}
+.kp-rel small{font-size:12px;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .kp-src{margin:0;font-size:11px;color:var(--muted)}.kp-src a{text-decoration:underline}
 :root{--side:#EEF0F4;--sel:#E2E6F0;--fg2:#3A4256;--line2:#DADDE4;--bg:#F3F4F7;--card:#fff;--fg:#12151C;--muted:#5B6170;--line:#E2E5EB;--chip:#EEF0F4;--accent:#3B5BFD;--on-accent:#fff;--visited:#5B3FB0;--shadow:0 6px 24px rgba(18,21,28,.08);color-scheme:light dark}
 @media (prefers-color-scheme:dark){:root{--side:#12151B;--sel:#232836;--fg2:#C3C8D2;--line2:#2E333D;--bg:#0E1014;--card:#171A21;--fg:#ECEEF2;--muted:#9AA1AF;--line:#262A33;--chip:#1F232C;--accent:#7B93FF;--on-accent:#0E1014;--visited:#B9A2F2;--shadow:0 6px 24px rgba(0,0,0,.4)}}
