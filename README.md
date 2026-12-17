@@ -148,6 +148,10 @@ entidade conhecida: "Paraná", "quem foi Santos Dumont", "Curitiba".
 - **Fatos:** Wikidata (CC0), só das entidades com página na Wikipedia em português.
 - **Resumo:** parágrafo de abertura da Wikipedia (CC BY-SA), buscado quando a ficha aparece
   e guardado por 30 dias. A ficha sempre mostra o crédito e o link.
+- **Imagem:** a principal do Wikimedia Commons (foto, bandeira ou logo), em 500 px (tamanho
+  padrão da Wikimedia), sempre com autor e licença. O navegador busca a imagem no nosso
+  servidor, que guarda uma cópia em `/data/entities/images`. Imagem sem licença conhecida
+  não aparece.
 - **Nome ambíguo:** escolhe a entidade mais conhecida (rótulo exato pesa mais que apelido) e
   lista as outras em "Também pode ser" (`?e=Q…` força uma delas).
 - **Buscas com operadores** (`site:`, aspas, `-palavra`) não mostram ficha.

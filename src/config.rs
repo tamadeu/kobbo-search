@@ -130,6 +130,13 @@ pub struct EntitiesConfig {
         default_value = "https://pt.wikipedia.org/w/api.php"
     )]
     pub wikipedia_api: String,
+    /// API do Wikimedia Commons, para a imagem da ficha e o crédito ("" = sem imagens)
+    #[arg(
+        long,
+        env = "COMMONS_API",
+        default_value = "https://commons.wikimedia.org/w/api.php"
+    )]
+    pub commons_api: String,
     /// Reimporta a base a cada N dias (0 = só quando pedir no admin ou na CLI)
     #[arg(long, env = "ENTITIES_REFRESH_DAYS", default_value_t = 0.0)]
     pub refresh_days: f64,

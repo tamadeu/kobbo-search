@@ -93,6 +93,7 @@ pub async fn serve(
         .route("/api/click", post(api_click))
         .route("/api/answer", get(api_answer))
         .route("/api/entity/summary", get(api_entity_summary))
+        .route("/img/e/{id}", get(entity_image))
         .route("/healthz", get(healthz))
         .route("/static/{*path}", get(static_file))
         .merge(crate::admin::routes())
@@ -245,14 +246,64 @@ async fn api_entity_summary(State(st): State<AppState>, Query(p): Query<EntityPa
     if !ok_id {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match st.entities.summary(&p.id).await {
-        Ok(Some(s)) => {
-            ([(header::CACHE_CONTROL, "public, max-age=86400")], Json(s)).into_response()
+    let image = async {
+        let file = st.entities.db()?.get(&p.id)?.image?;
+        match st.entities.image_info(&file).await {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::debug!("imagem do Commons ({file}): {e:#}");
+                None
+            }
         }
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+    };
+    let (summary, image) = tokio::join!(st.entities.summary(&p.id), image);
+    let summary = summary.unwrap_or_else(|e| {
+        tracing::debug!("resumo da Wikipedia ({}): {e:#}", p.id);
+        None
+    });
+    if summary.is_none() && image.is_none() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let body = serde_json::json!({
+        "extract": summary.as_ref().map(|s| s.extract.as_str()),
+        "url": summary.as_ref().map(|s| s.url.as_str()),
+        "image": image.map(|i| serde_json::json!({
+            "author": i.author, "license": i.license, "license_url": i.license_url, "page": i.page,
+        })),
+    });
+    (
+        [(header::CACHE_CONTROL, "public, max-age=86400")],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// Imagem da ficha (miniatura do Commons em cache no servidor).
+async fn entity_image(
+    State(st): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let valid = id.len() > 1
+        && id.len() <= 16
+        && id.starts_with('Q')
+        && id[1..].bytes().all(|b| b.is_ascii_digit());
+    if !valid {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match st.entities.image_bytes(&id).await {
+        Ok(Some((bytes, ct))) => (
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CACHE_CONTROL, "public, max-age=604800".to_owned()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
-            tracing::debug!("resumo da Wikipedia ({}): {e:#}", p.id);
-            StatusCode::NO_CONTENT.into_response()
+            tracing::debug!("imagem da entidade {id}: {e:#}");
+            StatusCode::NOT_FOUND.into_response()
         }
     }
 }
@@ -690,6 +741,7 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
 
     Some(format!(
         r#"<section class="card kp" aria-label="Sobre {label}">
+  {figure}
   <h2 class="kp-title">{label}</h2>
   {desc}
   <div class="kp-abs" data-id="{id}" hidden><p class="kp-text"></p><a class="kp-wiki" href="{wiki}" rel="noopener">Wikipedia</a></div>
@@ -698,6 +750,7 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
   {others}
   <p class="kp-src">Dados: <a href="https://www.wikidata.org/wiki/{id}" rel="noopener">Wikidata</a> · texto: Wikipedia (CC BY-SA)</p>
 </section>"#,
+        figure = figure_html(e),
         label = html_escape(&e.label),
         desc = if e.desc.is_empty() {
             String::new()
@@ -722,6 +775,24 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
             format!(r#"<div class="kp-others"><p class="hint">Também pode ser</p>{others}</div>"#)
         },
     ))
+}
+
+/// Imagem da ficha: escondida até carregar e o crédito chegar (sem crédito, não aparece).
+fn figure_html(e: &crate::entities::Entity) -> String {
+    let Some(file) = &e.image else {
+        return String::new();
+    };
+    let lower = file.to_ascii_lowercase();
+    let fit = if lower.ends_with(".svg") || lower.ends_with(".png") {
+        " contain"
+    } else {
+        ""
+    };
+    format!(
+        r#"<figure class="kp-fig{fit}" hidden><img src="/img/e/{id}" alt="{label}" decoding="async"><figcaption class="kp-credit"></figcaption></figure>"#,
+        id = html_escape(&e.id),
+        label = html_escape(&e.label),
+    )
 }
 
 /// Pergunta seguinte no card do resumo (desktop): nova busca já no modo Perguntar.
@@ -870,6 +941,12 @@ const PAGE_CSS: &str = r#"
 @font-face{font-family:"Space Grotesk";src:url(/static/fonts/space-grotesk.woff2) format("woff2");font-weight:300 700;font-display:swap}
 .cols{display:flex;flex-direction:column}.col-side{order:-1}
 .kp{padding:18px;margin:0 0 16px;display:flex;flex-direction:column;gap:12px}
+.kp-fig{margin:-18px -18px 0;position:relative;background:var(--chip);border-radius:20px 20px 0 0;overflow:hidden}
+.kp-fig[hidden]{display:none}
+.kp-fig img{display:block;width:100%;height:200px;object-fit:cover}
+.kp-fig.contain img{object-fit:contain;padding:16px;box-sizing:border-box}
+.kp-credit{padding:6px 12px;font-size:11px;color:var(--muted);background:var(--card);border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kp-credit a{text-decoration:underline}
 .kp-title{margin:0;font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:22px;line-height:1.2}
 .kp-desc{margin:-6px 0 0;font-size:14px;color:var(--muted)}
 .kp-abs[hidden]{display:none}.kp-text{margin:0;font-size:14px;line-height:1.55}
@@ -1034,6 +1111,8 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .col-side{order:0;display:flex;flex-direction:column;gap:16px}
   .col-side .related.only-d{display:flex}
   .kp{margin:0;padding:22px;border-radius:22px}
+  .kp-fig{margin:-22px -22px 0;border-radius:22px 22px 0 0}
+  .kp-fig img{height:220px}
   .kp-title{font-size:26px}
   .col-main{flex:1 1 auto;min-width:0;max-width:760px}
   .col-side{flex:0 0 320px;position:sticky;top:96px}
@@ -1174,13 +1253,33 @@ const PAGE_JS: &str = r#"
     }
   });
 
-  // ficha: parágrafo da Wikipedia
+  // ficha: parágrafo da Wikipedia e crédito da imagem (a imagem só aparece com o crédito)
   const kp = document.querySelector('.kp-abs[data-id]');
   if (kp) {
+    const fig = document.querySelector('.kp-fig');
+    let loaded = false, credited = false;
+    const reveal = () => { if (fig && loaded && credited) fig.hidden = false; };
+    if (fig) {
+      const img = fig.querySelector('img');
+      img.addEventListener('load', () => { loaded = true; reveal(); });
+      img.addEventListener('error', () => fig.remove());
+      if (img.complete && img.naturalWidth) loaded = true;
+    }
     fetch('/api/entity/summary?id=' + encodeURIComponent(kp.dataset.id))
       .then(r => r.status === 200 ? r.json() : null)
-      .then(s => { if (s && s.extract) { kp.querySelector('.kp-text').textContent = s.extract; kp.querySelector('.kp-wiki').href = s.url; kp.hidden = false; } })
-      .catch(() => {});
+      .then(s => {
+        if (!s) { if (fig) fig.remove(); return; }
+        if (s.extract) { kp.querySelector('.kp-text').textContent = s.extract; kp.querySelector('.kp-wiki').href = s.url; kp.hidden = false; }
+        if (fig && s.image) {
+          const c = fig.querySelector('figcaption'), i = s.image;
+          const a = document.createElement('a'); a.href = i.page; a.rel = 'noopener'; a.textContent = 'Foto: ' + i.author;
+          c.appendChild(a); c.appendChild(document.createTextNode(' · '));
+          if (i.license_url) { const l = document.createElement('a'); l.href = i.license_url; l.rel = 'noopener license'; l.textContent = i.license; c.appendChild(l); }
+          else c.appendChild(document.createTextNode(i.license));
+          credited = true; reveal();
+        } else if (fig) fig.remove();
+      })
+      .catch(() => { if (fig) fig.remove(); });
   }
 
   // compartilhar

@@ -1223,6 +1223,200 @@ fn clean_extract(s: &str) -> String {
     t
 }
 
+// ---------------------------------------------------------------- imagem (Wikimedia Commons)
+
+/// Crédito e endereço da imagem principal (miniatura de 500 px, tamanho padrão da Wikimedia).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ImageInfo {
+    pub thumb: String,
+    pub page: String,
+    pub author: String,
+    pub license: String,
+    #[serde(default)]
+    pub license_url: Option<String>,
+}
+
+/// Largura pedida à Wikimedia: tamanhos fora da lista padrão são limitados por eles.
+const THUMB_WIDTH: u32 = 500;
+/// Tamanho máximo de uma miniatura aceita.
+const MAX_IMAGE_BYTES: usize = 3 << 20;
+
+/// Texto simples a partir do HTML do Commons (o campo Artist vem com links e spans).
+pub fn strip_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.chars().count() > 80 {
+        format!("{}…", out.chars().take(80).collect::<String>().trim_end())
+    } else {
+        out
+    }
+}
+
+/// Nome estável do arquivo em cache para um arquivo do Commons.
+fn image_cache_name(file: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in file.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}-{THUMB_WIDTH}")
+}
+
+impl Entities {
+    fn images_dir(&self) -> PathBuf {
+        self.base.join("images")
+    }
+
+    /// Autor, licença e miniatura da imagem (cache de 30 dias; "sem imagem" vale 1 dia).
+    pub async fn image_info(&self, file: &str) -> Result<Option<ImageInfo>> {
+        let Some(db) = self.db() else { return Ok(None) };
+        let key = format!("img:{file}");
+        if let Ok(Some(v)) = db.db.get_cf(db.cf(CF_WIKI), &key) {
+            if let Ok((info, ts)) = serde_json::from_slice::<(Option<ImageInfo>, u64)>(&v) {
+                let ttl = if info.is_some() {
+                    WIKI_TTL_MS
+                } else {
+                    86_400_000
+                };
+                if now_ms().saturating_sub(ts) < ttl {
+                    return Ok(info);
+                }
+            }
+        }
+        if self.cfg.commons_api.is_empty() {
+            return Ok(None);
+        }
+        let _permit = self.wiki_sem.acquire().await?;
+        let title = format!("File:{file}");
+        let width = THUMB_WIDTH.to_string();
+        let resp: serde_json::Value = self
+            .http
+            .get(&self.cfg.commons_api)
+            .query(&[
+                ("action", "query"),
+                ("format", "json"),
+                ("formatversion", "2"),
+                ("prop", "imageinfo"),
+                ("titles", title.as_str()),
+                ("iiprop", "url|mime|extmetadata"),
+                ("iiurlwidth", width.as_str()),
+                (
+                    "iiextmetadatafilter",
+                    "Artist|Credit|LicenseShortName|LicenseUrl",
+                ),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let ii = resp.pointer("/query/pages/0/imageinfo/0");
+        let meta = |k: &str| {
+            ii.and_then(|i| i.pointer(&format!("/extmetadata/{k}/value")))
+                .and_then(|v| v.as_str())
+                .map(strip_html)
+                .filter(|s| !s.is_empty())
+        };
+        let info = (|| {
+            let ii = ii?;
+            let thumb = ii.get("thumburl")?.as_str()?.to_owned();
+            let page = ii.get("descriptionurl")?.as_str()?.to_owned();
+            // sem licença conhecida não dá para dar o crédito: melhor não mostrar
+            let license = meta("LicenseShortName")?;
+            let author = meta("Artist")
+                .or_else(|| meta("Credit"))
+                .unwrap_or_else(|| "autor desconhecido".into());
+            let license_url = ii
+                .pointer("/extmetadata/LicenseUrl/value")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("http"))
+                .map(str::to_owned);
+            Some(ImageInfo {
+                thumb,
+                page,
+                author,
+                license,
+                license_url,
+            })
+        })();
+        if let Ok(v) = serde_json::to_vec(&(&info, now_ms())) {
+            let _ = db.db.put_cf(db.cf(CF_WIKI), &key, v);
+        }
+        Ok(info)
+    }
+
+    /// Imagem da entidade, servida pelo nosso servidor (o navegador não fala com a Wikimedia).
+    /// Retorna (bytes, content-type). Fica em cache no disco, fora das gerações da base.
+    pub async fn image_bytes(&self, id: &str) -> Result<Option<(Vec<u8>, String)>> {
+        let Some(db) = self.db() else { return Ok(None) };
+        let Some(file) = db.get(id).and_then(|e| e.image) else {
+            return Ok(None);
+        };
+        let dir = self.images_dir();
+        let name = image_cache_name(&file);
+        let (path, ct_path) = (dir.join(&name), dir.join(format!("{name}.ct")));
+        if let (Ok(b), Ok(ct)) = (
+            tokio::fs::read(&path).await,
+            tokio::fs::read_to_string(&ct_path).await,
+        ) {
+            return Ok(Some((b, ct)));
+        }
+        let Some(info) = self.image_info(&file).await? else {
+            return Ok(None);
+        };
+        // só baixa do mesmo domínio da API configurada ou da Wikimedia
+        let api_host = url::Url::parse(&self.cfg.commons_api)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        let thumb = url::Url::parse(&info.thumb)?;
+        let host = thumb.host_str().unwrap_or_default();
+        if !(host.ends_with(".wikimedia.org") || Some(host) == api_host.as_deref()) {
+            bail!("miniatura fora da Wikimedia: {host}");
+        }
+        let _permit = self.wiki_sem.acquire().await?;
+        let resp = self.http.get(thumb).send().await?.error_for_status()?;
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        // SVG pode carregar script: só imagens rasterizadas
+        if !matches!(
+            ct.as_str(),
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+        ) {
+            bail!("tipo de imagem não aceito: {ct}");
+        }
+        let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            bail!("imagem grande demais ({} bytes)", bytes.len());
+        }
+        tokio::fs::create_dir_all(&dir).await?;
+        let tmp = dir.join(format!("{name}.tmp"));
+        tokio::fs::write(&tmp, &bytes).await?;
+        tokio::fs::write(&ct_path, &ct).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(Some((bytes.to_vec(), ct)))
+    }
+}
+
 // ---------------------------------------------------------------- formatação
 
 const MONTHS: [&str; 12] = [
@@ -1433,6 +1627,18 @@ mod tests {
     }
 
     #[test]
+    fn strips_commons_html_and_names_cache() {
+        assert_eq!(
+            strip_html(
+                r#"<a href="//commons.wikimedia.org/wiki/User:X" title="User:X">Fulano &amp; Cia</a>"#
+            ),
+            "Fulano & Cia"
+        );
+        assert_eq!(image_cache_name("A.jpg"), image_cache_name("A.jpg"));
+        assert_ne!(image_cache_name("A.jpg"), image_cache_name("B.jpg"));
+    }
+
+    #[test]
     fn query_normalization() {
         assert_eq!(
             entity_query("Quem foi Santos Dumont?").unwrap(),
@@ -1463,6 +1669,7 @@ mod tests {
             dump_url: String::new(),
             wikidata_api: String::new(),
             wikipedia_api: "https://pt.wikipedia.org/w/api.php".into(),
+            commons_api: String::new(),
             refresh_days: 0.0,
             user_agent: "teste".into(),
         };
