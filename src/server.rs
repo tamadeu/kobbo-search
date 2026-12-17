@@ -325,13 +325,13 @@ fn home(docs: u64, top: &[String]) -> String {
         .map(|(q, l)| (q.to_string(), l.to_string()))
         .collect();
         format!(
-            r#"<section class="sec"><h2 class="label">Dicas de busca</h2><div class="chips">{}</div></section>"#,
+            r#"<section class="sec explore"><h2 class="label">Dicas de busca</h2><div class="chips">{}</div></section>"#,
             chips(&tips)
         )
     } else {
         let items: Vec<(String, String)> = top.iter().map(|q| (q.clone(), q.clone())).collect();
         format!(
-            r#"<section class="sec"><h2 class="label">Em alta</h2><div class="chips">{}</div></section>"#,
+            r#"<section class="sec explore"><h2 class="label">Em alta</h2><div class="chips">{}</div></section>"#,
             chips(&items)
         )
     };
@@ -346,7 +346,7 @@ fn home(docs: u64, top: &[String]) -> String {
 </section>
 <!--dock-->
 <section class="sec" id="recentes" hidden>
-  <div class="sec-head"><h2 class="label">Continuar</h2><button type="button" class="link-btn" id="clear-recent">Limpar</button></div>
+  <div class="sec-head"><h2 class="label">Continuar<span class="only-d"> de onde parou</span></h2><button type="button" class="link-btn" id="clear-recent">Limpar</button></div>
   <div class="recent" id="recent-list"></div>
   <p class="hint">Suas buscas ficam só neste aparelho.</p>
 </section>
@@ -401,7 +401,7 @@ fn results_html(
     answer: Option<bool>,
     related: &[String],
 ) -> String {
-    let mut h = String::new();
+    let mut h = String::from(r#"<div class="cols"><div class="col-main">"#);
     if let Some(orig) = &r.corrected_from {
         h.push_str(&format!(
             r#"<p class="fix">Mostrando resultados para <a href="/?q={}">{}</a>. Nada encontrado para <i>{}</i>.</p>"#,
@@ -435,10 +435,12 @@ fn results_html(
         h.push_str(&format!(
             r#"<section id="answer" class="card answer" data-auto="{}" aria-live="polite">
   <div class="ans-head">{ICON_SPARK}Resumo</div>
+  <p class="ans-title only-d">{qtitle}</p>
   <div class="ans-body">{}</div>
   {}
   <div class="ans-src"></div>
   <p class="ans-note"{}>Gerado por IA a partir das páginas abaixo. Confira nas fontes.</p>
+  {follow}
   {}
 </section>"#,
             u8::from(auto),
@@ -452,8 +454,10 @@ fn results_html(
             if related_html.is_empty() {
                 String::new()
             } else {
-                format!(r#"<div class="divider"></div>{related_html}"#)
-            }
+                format!(r#"<div class="only-m"><div class="divider"></div>{related_html}</div>"#)
+            },
+            qtitle = html_escape(&r.query),
+            follow = FOLLOW_FORM,
         ));
     }
     let stats = if r.total == 0 {
@@ -504,7 +508,7 @@ fn results_html(
     }
     if answer.is_none() && !related_html.is_empty() {
         h.push_str(&format!(
-            r#"<section class="card related">{related_html}</section>"#
+            r#"<section class="card related only-m">{related_html}</section>"#
         ));
     }
 
@@ -529,8 +533,27 @@ fn results_html(
         }
         h.push_str("</nav>");
     }
+    h.push_str("</div>");
+    if !related_html.is_empty() {
+        h.push_str(&format!(
+            r#"<aside class="col-side"><section class="card related">{}</section></aside>"#,
+            related_html.replace(
+                r#"<div class="label sm">Aprofundar</div>"#,
+                r#"<h2 class="side-h">Aprofundar</h2>"#
+            )
+        ));
+    }
+    h.push_str("</div>");
     h
 }
+
+/// Pergunta seguinte no card do resumo (desktop): nova busca já no modo Perguntar.
+const FOLLOW_FORM: &str = r#"<form class="follow only-d" action="/" method="get">
+    <label for="fq" class="sr">Fazer outra pergunta</label>
+    <input id="fq" name="q" placeholder="Faça outra pergunta…" autocomplete="off">
+    <input type="hidden" name="ia" value="1">
+    <button class="go sq" aria-label="Perguntar"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+  </form>"#;
 
 fn dock(q: &str, ctx: &Ctx) -> String {
     let modes = if ctx.ask_enabled {
@@ -549,8 +572,11 @@ fn dock(q: &str, ctx: &Ctx) -> String {
         r#"<div class="dock">
 <form action="/" method="get" class="search" role="search">
   <div class="field">
+    <svg class="lead" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
     <label for="q" class="sr">Pesquisar</label>
     <input id="q" name="q" value="{v}" placeholder="{ph}" autocomplete="off" enterkeyhint="search" autocapitalize="off" spellcheck="false">
+    <span class="tool-hint">Use "aspas", site:dominio.com.br ou -palavra</span>
+    <kbd class="kbd" id="kbd">Ctrl K</kbd>
     <button type="button" class="ghost" id="clear" aria-label="Limpar"{clear_hidden}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     <button type="button" class="ghost" id="mic" aria-label="Falar" hidden><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
     <button class="go" aria-label="Buscar"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg></button>
@@ -565,6 +591,50 @@ fn dock(q: &str, ctx: &Ctx) -> String {
             "Pesquisar na web"
         },
         clear_hidden = if q.is_empty() { " hidden" } else { "" },
+    )
+}
+
+/// Barra lateral do desktop: nova busca, modos e buscas recentes (do aparelho).
+fn sidebar(q: &str, ctx: &Ctx) -> String {
+    let buscar = if q.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/?q={}", url_encode(q))
+    };
+    let perguntar = if q.is_empty() {
+        "/?ia=1".to_owned()
+    } else {
+        format!("/?q={}&ia=1", url_encode(q))
+    };
+    let item = |href: &str, label: &str, on: bool| {
+        format!(
+            r#"<a href="{}" class="side-item{}"{}>{label}</a>"#,
+            html_escape(href),
+            if on { " on" } else { "" },
+            if on { r#" aria-current="page""# } else { "" }
+        )
+    };
+    let modes = if ctx.ask_enabled {
+        format!(
+            r#"<nav class="side-modes" aria-label="Modo">{}{}</nav>"#,
+            item(&buscar, "Buscar", !ctx.ask),
+            item(&perguntar, "Perguntar", ctx.ask)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<aside class="side" aria-label="Navegação">
+  <a href="/" class="logo side-logo">kobbo<span>search</span></a>
+  <a href="/{new_q}" class="side-new"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Nova busca</a>
+  {modes}
+  <div class="side-recent">
+    <h2 class="label side-label">Recentes</h2>
+    <div id="side-recent-list"></div>
+    <p class="hint side-empty" id="side-empty">Suas buscas aparecem aqui e ficam só neste aparelho.</p>
+  </div>
+</aside>"#,
+        new_q = if ctx.ask { "?ia=1" } else { "" },
     )
 }
 
@@ -602,12 +672,16 @@ fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
 <link rel="preload" href="/static/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <style>{css}</style></head>
 <body class="{page_cls}" data-q="{dq}">
+<div class="app">
+{side}
 <main class="wrap">
 {main}
 </main>
+</div>
 <script>{script}</script>
 </body></html>"##,
         css = PAGE_CSS,
+        side = sidebar(q, ctx),
         dq = html_escape(q),
         script = PAGE_JS
     )
@@ -617,12 +691,13 @@ fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
 const PAGE_CSS: &str = r#"
 @font-face{font-family:Inter;src:url(/static/fonts/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
 @font-face{font-family:"Space Grotesk";src:url(/static/fonts/space-grotesk.woff2) format("woff2");font-weight:300 700;font-display:swap}
-:root{--bg:#F3F4F7;--card:#fff;--fg:#12151C;--muted:#5B6170;--line:#E2E5EB;--chip:#EEF0F4;--accent:#3B5BFD;--on-accent:#fff;--visited:#5B3FB0;--shadow:0 6px 24px rgba(18,21,28,.08);color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#0E1014;--card:#171A21;--fg:#ECEEF2;--muted:#9AA1AF;--line:#262A33;--chip:#1F232C;--accent:#7B93FF;--on-accent:#0E1014;--visited:#B9A2F2;--shadow:0 6px 24px rgba(0,0,0,.4)}}
+:root{--side:#EEF0F4;--sel:#E2E6F0;--fg2:#3A4256;--line2:#DADDE4;--bg:#F3F4F7;--card:#fff;--fg:#12151C;--muted:#5B6170;--line:#E2E5EB;--chip:#EEF0F4;--accent:#3B5BFD;--on-accent:#fff;--visited:#5B3FB0;--shadow:0 6px 24px rgba(18,21,28,.08);color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--side:#12151B;--sel:#232836;--fg2:#C3C8D2;--line2:#2E333D;--bg:#0E1014;--card:#171A21;--fg:#ECEEF2;--muted:#9AA1AF;--line:#262A33;--chip:#1F232C;--accent:#7B93FF;--on-accent:#0E1014;--visited:#B9A2F2;--shadow:0 6px 24px rgba(0,0,0,.4)}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 a{color:inherit;text-decoration:none}
 button{font:inherit;color:inherit}
+.side,.only-d,.lead,.tool-hint,.kbd{display:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .wrap{max-width:680px;margin:0 auto;padding:0 16px 172px}
 .logo{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;font-size:20px;letter-spacing:-.03em}.logo span{color:var(--accent);font-weight:500;margin-left:1px}
@@ -712,6 +787,72 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .rhead .logo.sm{display:inline;margin-right:14px}
   .rhead .rq{display:none}
   .rhead{padding-top:20px}
+}
+
+@media (min-width:1024px){
+  .only-m{display:none}
+  span.only-d{display:inline}.ans-title.only-d{display:block}.follow.only-d{display:flex}
+  .app{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:100vh}
+  .side{display:flex;flex-direction:column;gap:20px;position:sticky;top:0;height:100vh;overflow-y:auto;padding:24px 16px;background:var(--side);border-right:1px solid var(--line)}
+  .side-logo{padding:6px 8px}
+  .side-new{display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:14px;background:var(--card);font-size:14px;font-weight:600;box-shadow:0 1px 2px rgba(18,21,28,.06)}
+  .side-modes{display:flex;flex-direction:column;gap:2px;font-size:14px}
+  .side-item{padding:10px 14px;border-radius:10px;color:var(--fg2)}.side-item:hover{background:var(--sel)}
+  .side-item.on{background:var(--sel);color:var(--fg);font-weight:600}
+  .side-recent{display:flex;flex-direction:column;gap:2px}
+  .side-label{font-size:12px;padding:0 14px 6px}
+  #side-recent-list{display:flex;flex-direction:column;gap:2px}
+  #side-recent-list a{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:10px;font-size:14px;color:var(--fg2);min-width:0}
+  #side-recent-list a span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #side-recent-list a:hover{background:var(--sel)}
+  #side-recent-list a.on{background:var(--card);color:var(--fg)}
+  #side-recent-list a.on::before{content:"";width:6px;height:6px;border-radius:3px;background:var(--accent);flex:none}
+  .side-empty{padding:0 14px;margin:0}.side-empty[hidden]{display:none}
+  .wrap{max-width:none;margin:0;padding:28px 40px 48px;min-width:0}
+  .topbar{display:none}
+  .modes{display:none}
+  .serp .rhead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);padding:0}
+  .home .wrap{display:flex;flex-direction:column;align-items:center;padding-top:96px}
+  .home .wrap>*{width:100%;max-width:760px}
+  .home .hello{padding:0 0 28px}
+  .hello h1{font-size:48px;line-height:1.08;letter-spacing:-.025em;max-width:none}
+  .greet{font-size:15px}
+  .home .dock{position:static;padding:0;margin:0;border:0;background:none}
+  .home .search{max-width:none}
+  .home .field{flex-wrap:wrap;gap:6px;border-radius:26px;padding:18px 18px 12px 24px;box-shadow:0 10px 36px rgba(18,21,28,.08)}
+  .home .field input{flex:1 1 100%;font-size:18px}
+  .home .tool-hint{display:block;flex:1;min-width:0;font-size:13px;color:var(--muted)}
+  .home .ghost,.home .go{border-radius:14px}
+  .home #mic{background:var(--chip);color:var(--fg)}
+  .home .explore{padding-top:28px}
+  .explore .label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .chips{padding:0}
+  .home .sec-head{padding:0 0 12px}
+  .sec .hint{padding-left:0}
+  .recent{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));overflow:visible;margin:0;padding:0}
+  .rcard{min-height:0;border-radius:18px}.rcard:nth-child(n+7){display:none}
+  .rq-t{font-size:17px}
+  .serp .dock{position:sticky;top:0;margin:0 0 20px;padding:0;border:0;background:var(--bg);box-shadow:0 -28px 0 var(--bg)}
+  .serp .search{max-width:880px;margin:0}
+  .serp .field{gap:10px;border-radius:22px;padding:6px 6px 6px 22px}
+  .serp .lead{display:block;flex:none;color:var(--muted)}
+  .serp .kbd{display:inline-block}
+  .kbd{flex:none;font:12px Inter,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line2);border-radius:6px;padding:3px 7px}
+  .go{border-radius:16px}.go.sq{border-radius:12px}
+  .cols{display:flex;gap:20px;align-items:flex-start}
+  .col-main{flex:1 1 auto;min-width:0;max-width:760px}
+  .col-side{flex:0 0 320px;position:sticky;top:96px}
+  .col-side .related{margin:0;padding:20px}
+  .side-h{margin:0;font-size:14px;font-weight:600}
+  .answer{padding:24px;gap:14px;border-radius:22px}
+  .ans-title{margin:0;font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:28px;line-height:1.2;letter-spacing:-.01em;overflow-wrap:anywhere}
+  .ans-body{font-size:16px;line-height:1.6}
+  .follow{align-items:center;gap:8px;border:1px solid var(--line2);border-radius:16px;padding:4px 4px 4px 16px}
+  .follow:focus-within{border-color:var(--accent)}
+  .follow input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--fg);font:15px Inter,system-ui,sans-serif;height:44px}
+  .hit{padding:18px 20px;border-radius:18px}
+  .title{font-size:18px}.snippet{font-size:14px;line-height:1.5}
+  .pager{justify-content:flex-start}
 }
 "#;
 
@@ -817,6 +958,26 @@ const PAGE_JS: &str = r#"
     draw();
     document.getElementById('clear-recent').addEventListener('click', () => { store.set(KEY, []); draw(); });
   }
+
+  // barra lateral (desktop): recentes do aparelho
+  const side = document.getElementById('side-recent-list');
+  if (side) {
+    const list = store.get(KEY, []);
+    side.innerHTML = list.map(x =>
+      '<a href="/?q=' + encodeURIComponent(x.q) + '"' + (norm(x.q) === norm(q) ? ' class="on" aria-current="page"' : '') +
+      '><span>' + esc(x.q) + '</span></a>').join('');
+    document.getElementById('side-empty').hidden = list.length > 0;
+  }
+
+  // atalho: Ctrl/⌘ K ou / foca a busca
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const kbd = document.getElementById('kbd'); if (kbd && mac) kbd.textContent = '⌘K';
+  document.addEventListener('keydown', e => {
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName || '')) || e.target.isContentEditable;
+    if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
+      e.preventDefault(); inp.focus(); inp.select();
+    }
+  });
 
   // compartilhar
   const share = document.getElementById('share');
