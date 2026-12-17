@@ -1,0 +1,101 @@
+# Testa tudo a cada push/PR; na main, gera a imagem no GHCR e avisa o Dokploy.
+# O servidor só puxa a imagem pronta: o deploy deixa de compilar Rust lá.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  test:
+    name: Testes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependências do sistema (RocksDB, USearch)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev cmake g++
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: admin-ui/package-lock.json
+
+      - name: Admin (tipos + build)
+        working-directory: admin-ui
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python para o modelo de teste dos embeddings
+        run: pip install safetensors numpy "tokenizers<0.22"
+
+      - name: Formatação
+        run: cargo fmt --check
+
+      - name: Testes
+        run: cargo test --locked
+
+  image:
+    name: Imagem no GHCR
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build e push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          # cache das camadas (dependências do Rust e do npm) entre execuções
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy no Dokploy
+        env:
+          DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+        if: env.DOKPLOY_WEBHOOK_URL != ''
+        run: |
+          payload=$(jq -n \
+            --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" \
+            --arg actor "$GITHUB_ACTOR" --arg pkg "$IMAGE:latest" \
+            '{ref: $ref, head_commit: {id: $sha, message: "CI: nova imagem"}, repository: {full_name: $repo},
+              pusher: {name: $actor}, registry_package: {package_version: {package_url: $pkg}}}')
+          curl -fsS -X POST "$DOKPLOY_WEBHOOK_URL" \
+            -H "Content-Type: application/json" -H "X-GitHub-Event: push" -d "$payload"

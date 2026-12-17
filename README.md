@@ -36,6 +36,8 @@ kobbo-search seed https://site.com.br/     # adiciona sementes na fronteira
 kobbo-search search "vinho tinto" -l 20    # busca no índice local (mostra bm25 e hostrank)
 kobbo-search rank                          # recalcula o HostRank agora
 kobbo-search stats                         # contadores do RocksDB e da fronteira
+kobbo-search backups                       # lista os backups no S3
+kobbo-search restore latest --force        # restaura (com o crawler parado)
 ```
 
 Todas as opções podem vir de variáveis de ambiente. Veja [`.env.example`](.env.example) ou `kobbo-search crawl --help`.
@@ -137,6 +139,46 @@ cd admin-ui && npm install
 KOBBO_URL=http://localhost:8080 npm run dev   # proxy de /admin/api para um crawl local
 npm run build                                  # gera admin-ui/dist, embutido no próximo cargo build
 ```
+
+## Backup
+
+Com o S3 (RustFS) configurado, o crawler faz backup do `/data` a cada `BACKUP_EVERY_HOURS`
+(24 h; o primeiro 30 min depois de subir) e mantém os últimos `BACKUP_KEEP` (7). Também dá para
+disparar pelo admin (Painel → Ações → Fazer backup agora), que mostra o status do último.
+
+O que entra: checkpoint consistente do RocksDB, segmentos do Tantivy, índice vetorial,
+vocabulário e HostRank — tudo em `s3://<bucket>/backups/<AAAAMMDDTHHMMSSZ>/`, com um
+`manifest.json` gravado por último (backup sem manifest = incompleto, ignorado e limpo). Os
+WARCs já ficam no bucket e não entram. O modelo de embeddings é baixado de novo se faltar.
+
+Restaurar:
+
+- **Volume perdido**: suba o serviço com `RESTORE_IF_EMPTY=true` e um volume vazio — ele
+  restaura o último backup antes de abrir o banco.
+- **Voltar a um backup específico**: `RESTORE_ON_START=20261217T013000Z` (ou `latest`) e
+  redeploy. Os dados atuais vão para `/data/pre-restore-*` e um marcador impede repetir o
+  restore nos próximos restarts; depois tire a variável.
+- **Linha de comando** (com o crawler parado): `kobbo-search backups`,
+  `kobbo-search restore [nome|latest] [--force]`, `kobbo-search backup`.
+
+## CI e deploy por imagem
+
+`.github/workflows/ci.yml` roda formatação, build do admin e `cargo test` em todo push e PR.
+Na `main`, constrói a imagem com cache e publica em `ghcr.io/tamadeu/kobbo-search:latest`
+(e `:<sha>`), depois chama o webhook do Dokploy. O servidor só puxa a imagem: o deploy cai de
+~15 min de compilação para o tempo do pull.
+
+Para ligar no Dokploy (uma vez):
+
+1. GitHub → Settings → Developer settings → Personal access token (classic) com
+   `read:packages`.
+2. Dokploy → Registry: adicione `ghcr.io` com seu usuário do GitHub e esse token.
+3. Na aplicação: General → Provider **Docker**, imagem `ghcr.io/tamadeu/kobbo-search:latest`,
+   registry o do passo 2. Volume, variáveis, domínio e Swarm Settings continuam iguais.
+4. Deployments → copie a **Webhook URL** e salve no GitHub como secret
+   `DOKPLOY_WEBHOOK_URL` (Settings → Secrets and variables → Actions).
+
+Sem o secret, a imagem é publicada e o deploy fica manual (botão Deploy no Dokploy).
 
 ## Deploy no Dokploy
 
