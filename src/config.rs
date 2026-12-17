@@ -135,7 +135,8 @@ pub struct EntitiesConfig {
     pub refresh_days: f64,
     /// User-Agent nas chamadas à Wikimedia (a política deles pede um contato)
     #[arg(
-        long,
+        long = "entities-user-agent",
+        id = "entities_user_agent",
         env = "ENTITIES_USER_AGENT",
         default_value = "KobboSearch/0.1 (+https://kobbo.com.br/bot)"
     )]
@@ -382,4 +383,24 @@ pub struct BackupConfig {
     /// Com o DATA_DIR vazio (volume novo), restaura o último backup automaticamente
     #[arg(long, env = "RESTORE_IF_EMPTY", default_value_t = false, action = clap::ArgAction::Set)]
     pub restore_if_empty: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Pega opções com nomes repetidos entre configurações combinadas (flatten),
+    /// que só quebram ao subir o binário.
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+        for args in [
+            vec!["kobbo-search", "crawl"],
+            vec!["kobbo-search", "serve"],
+            vec!["kobbo-search", "entities", "lookup", "x"],
+        ] {
+            Cli::try_parse_from(args.clone()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+    }
 }
