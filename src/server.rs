@@ -42,6 +42,9 @@ struct SearchParams {
     /// "1" = modo Perguntar (gera o resumo com IA sempre)
     #[serde(default)]
     ia: Option<String>,
+    /// entidade escolhida para a ficha (quando o nome é ambíguo), ex: Q127892
+    #[serde(default)]
+    e: Option<String>,
 }
 
 impl SearchParams {
@@ -58,6 +61,7 @@ pub struct AppState {
     pub admin: Arc<AdminAuth>,
     pub ch: ClickHouse,
     pub answer: Option<Arc<AnswerService>>,
+    pub entities: Arc<crate::entities::Entities>,
 }
 
 impl FromRef<AppState> for Arc<SearchService> {
@@ -72,6 +76,7 @@ pub async fn serve(
     crawler: Option<Arc<Crawler>>,
     ch: ClickHouse,
     answer: Option<Arc<AnswerService>>,
+    entities: Arc<crate::entities::Entities>,
 ) -> Result<()> {
     let state = AppState {
         search,
@@ -79,6 +84,7 @@ pub async fn serve(
         admin: Arc::new(AdminAuth::from_env()),
         ch,
         answer,
+        entities,
     };
     let app = Router::new()
         .route("/", get(page))
@@ -86,6 +92,7 @@ pub async fn serve(
         .route("/api/suggest", get(api_suggest))
         .route("/api/click", post(api_click))
         .route("/api/answer", get(api_answer))
+        .route("/api/entity/summary", get(api_entity_summary))
         .route("/healthz", get(healthz))
         .route("/static/{*path}", get(static_file))
         .merge(crate::admin::routes())
@@ -224,6 +231,32 @@ async fn api_answer(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct EntityParams {
+    id: String,
+}
+
+/// Parágrafo de abertura da Wikipedia para a ficha (carregado depois da página).
+async fn api_entity_summary(State(st): State<AppState>, Query(p): Query<EntityParams>) -> Response {
+    let ok_id = p.id.len() <= 16
+        && p.id.starts_with('Q')
+        && p.id.len() > 1
+        && p.id[1..].bytes().all(|b| b.is_ascii_digit());
+    if !ok_id {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match st.entities.summary(&p.id).await {
+        Ok(Some(s)) => {
+            ([(header::CACHE_CONTROL, "public, max-age=86400")], Json(s)).into_response()
+        }
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            tracing::debug!("resumo da Wikipedia ({}): {e:#}", p.id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
+}
+
 async fn healthz(State(st): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
@@ -285,6 +318,15 @@ async fn page(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Resp
     log_search(&st, &results, page_n);
     let answer = (ctx.ask_enabled && page_n == 1 && !results.hits.is_empty())
         .then(|| ctx.ask || looks_like_question(&results.query));
+    let panel = if page_n == 1 {
+        let (ents, q2, forced) = (st.entities.clone(), q.clone(), p.e.clone());
+        tokio::task::spawn_blocking(move || panel_html(&ents, &q2, forced.as_deref()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let related = if page_n == 1 {
         st.search.signals.suggest(&results.query, 4)
     } else {
@@ -292,7 +334,7 @@ async fn page(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Resp
     };
     Html(layout(
         &q,
-        &results_html(&results, page_n, answer, &related),
+        &results_html(&results, page_n, answer, &related, panel.as_deref()),
         &ctx,
     ))
     .into_response()
@@ -400,6 +442,7 @@ fn results_html(
     page_n: usize,
     answer: Option<bool>,
     related: &[String],
+    panel: Option<&str>,
 ) -> String {
     let mut h = String::from(r#"<div class="cols"><div class="col-main">"#);
     if let Some(orig) = &r.corrected_from {
@@ -534,17 +577,151 @@ fn results_html(
         h.push_str("</nav>");
     }
     h.push_str("</div>");
-    if !related_html.is_empty() {
-        h.push_str(&format!(
-            r#"<aside class="col-side"><section class="card related">{}</section></aside>"#,
-            related_html.replace(
-                r#"<div class="label sm">Aprofundar</div>"#,
-                r#"<h2 class="side-h">Aprofundar</h2>"#
-            )
-        ));
+    if panel.is_some() || !related_html.is_empty() {
+        h.push_str(r#"<aside class="col-side">"#);
+        if let Some(p) = panel {
+            h.push_str(p);
+        }
+        if !related_html.is_empty() {
+            h.push_str(&format!(
+                r#"<section class="card related only-d">{}</section>"#,
+                related_html.replace(
+                    r#"<div class="label sm">Aprofundar</div>"#,
+                    r#"<h2 class="side-h">Aprofundar</h2>"#
+                )
+            ));
+        }
+        h.push_str("</aside>");
     }
     h.push_str("</div>");
     h
+}
+
+/// Ficha da entidade (coluna da direita no desktop, topo no celular).
+fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -> Option<String> {
+    use crate::entities::{FACTS, Val, format_val};
+    let db = ents.db()?;
+    let norm = crate::entities::entity_query(q)?;
+    let l = db.link(&norm, forced)?;
+    let e = &l.entity;
+    let qenc = url_encode(q);
+
+    let mut rows = String::new();
+    let mut shown = 0;
+    let mut area = None;
+    for f in &e.facts {
+        if shown >= 8 {
+            break;
+        }
+        let Some((_, label)) = FACTS.iter().find(|(p, _)| *p == f.p) else {
+            continue;
+        };
+        if f.p == "P2046" {
+            if let Some(Val::Qty { n, .. }) = f.v.first() {
+                area = Some(*n);
+            }
+        }
+        let vals: Vec<String> =
+            f.v.iter()
+                .filter_map(|v| format_val(&db, v))
+                .map(|s| match s.link {
+                    Some(id) => format!(
+                        r#"<a href="/?q={}&e={}">{}</a>"#,
+                        url_encode(&s.text),
+                        html_escape(&id),
+                        html_escape(&s.text)
+                    ),
+                    None => html_escape(&s.text),
+                })
+                .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        rows.push_str(&format!(
+            r#"<div class="kp-row"><dt>{label}</dt><dd>{}</dd></div>"#,
+            vals.join(", ")
+        ));
+        shown += 1;
+    }
+
+    let mut links = String::new();
+    if let Some(site) = &e.website {
+        let host = url::Url::parse(site)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_owned())
+            })
+            .unwrap_or_default();
+        links.push_str(&format!(
+            r#"<a class="chip" href="{}" rel="noopener">Site oficial<span class="kp-host">{}</span></a>"#,
+            html_escape(site),
+            html_escape(&host)
+        ));
+    }
+    if let Some((lat, lon)) = e.coord {
+        let zoom = match area {
+            Some(a) if a > 50_000.0 => 6,
+            Some(a) if a > 1_000.0 => 9,
+            Some(_) => 12,
+            None => 10,
+        };
+        links.push_str(&format!(
+            r##"<a class="chip" href="https://www.openstreetmap.org/?mlat={lat:.5}&amp;mlon={lon:.5}#map={zoom}/{lat:.4}/{lon:.4}" rel="noopener">Ver no mapa</a>"##
+        ));
+    }
+
+    let others: String = l
+        .others
+        .iter()
+        .map(|(id, label, desc)| {
+            format!(
+                r#"<a class="kp-other" href="/?q={qenc}&e={}"><span>{}</span>{}</a>"#,
+                html_escape(id),
+                html_escape(label),
+                if desc.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#"<small>{}</small>"#, html_escape(desc))
+                }
+            )
+        })
+        .collect();
+
+    Some(format!(
+        r#"<section class="card kp" aria-label="Sobre {label}">
+  <h2 class="kp-title">{label}</h2>
+  {desc}
+  <div class="kp-abs" data-id="{id}" hidden><p class="kp-text"></p><a class="kp-wiki" href="{wiki}" rel="noopener">Wikipedia</a></div>
+  {facts}
+  {links}
+  {others}
+  <p class="kp-src">Dados: <a href="https://www.wikidata.org/wiki/{id}" rel="noopener">Wikidata</a> · texto: Wikipedia (CC BY-SA)</p>
+</section>"#,
+        label = html_escape(&e.label),
+        desc = if e.desc.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<p class="kp-desc">{}</p>"#, html_escape(&e.desc))
+        },
+        id = html_escape(&e.id),
+        wiki = html_escape(&ents.wiki_url(&e.title)),
+        facts = if rows.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<dl class="kp-facts">{rows}</dl>"#)
+        },
+        links = if links.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="kp-links">{links}</div>"#)
+        },
+        others = if others.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="kp-others"><p class="hint">Também pode ser</p>{others}</div>"#)
+        },
+    ))
 }
 
 /// Pergunta seguinte no card do resumo (desktop): nova busca já no modo Perguntar.
@@ -691,6 +868,20 @@ fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
 const PAGE_CSS: &str = r#"
 @font-face{font-family:Inter;src:url(/static/fonts/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
 @font-face{font-family:"Space Grotesk";src:url(/static/fonts/space-grotesk.woff2) format("woff2");font-weight:300 700;font-display:swap}
+.cols{display:flex;flex-direction:column}.col-side{order:-1}
+.kp{padding:18px;margin:0 0 16px;display:flex;flex-direction:column;gap:12px}
+.kp-title{margin:0;font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:22px;line-height:1.2}
+.kp-desc{margin:-6px 0 0;font-size:14px;color:var(--muted)}
+.kp-abs[hidden]{display:none}.kp-text{margin:0;font-size:14px;line-height:1.55}
+.kp-wiki{display:inline-block;margin-top:4px;font-size:12px;color:var(--muted);text-decoration:underline}
+.kp-facts{margin:0;display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.kp-row{display:grid;grid-template-columns:minmax(0,40%) minmax(0,1fr);gap:12px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px}
+.kp-row dt{color:var(--muted)}.kp-row dd{margin:0;overflow-wrap:anywhere}.kp-row a{color:var(--accent)}
+.kp-links{display:flex;flex-wrap:wrap;gap:8px}.kp-host{margin-left:6px;color:var(--muted);font-size:12px}
+.kp-others{display:flex;flex-direction:column;gap:6px}.kp-others .hint{margin:0}
+.kp-other{display:flex;flex-direction:column;padding:9px 12px;border-radius:12px;border:1px solid var(--line);font-size:14px}
+.kp-other small{color:var(--muted);font-size:12px}
+.kp-src{margin:0;font-size:11px;color:var(--muted)}.kp-src a{text-decoration:underline}
 :root{--side:#EEF0F4;--sel:#E2E6F0;--fg2:#3A4256;--line2:#DADDE4;--bg:#F3F4F7;--card:#fff;--fg:#12151C;--muted:#5B6170;--line:#E2E5EB;--chip:#EEF0F4;--accent:#3B5BFD;--on-accent:#fff;--visited:#5B3FB0;--shadow:0 6px 24px rgba(18,21,28,.08);color-scheme:light dark}
 @media (prefers-color-scheme:dark){:root{--side:#12151B;--sel:#232836;--fg2:#C3C8D2;--line2:#2E333D;--bg:#0E1014;--card:#171A21;--fg:#ECEEF2;--muted:#9AA1AF;--line:#262A33;--chip:#1F232C;--accent:#7B93FF;--on-accent:#0E1014;--visited:#B9A2F2;--shadow:0 6px 24px rgba(0,0,0,.4)}}
 *{box-sizing:border-box}
@@ -839,7 +1030,11 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .serp .kbd{display:inline-block}
   .kbd{flex:none;font:12px Inter,system-ui,sans-serif;color:var(--muted);border:1px solid var(--line2);border-radius:6px;padding:3px 7px}
   .go{border-radius:16px}.go.sq{border-radius:12px}
-  .cols{display:flex;gap:20px;align-items:flex-start}
+  .cols{flex-direction:row;gap:20px;align-items:flex-start}
+  .col-side{order:0;display:flex;flex-direction:column;gap:16px}
+  .col-side .related.only-d{display:flex}
+  .kp{margin:0;padding:22px;border-radius:22px}
+  .kp-title{font-size:26px}
   .col-main{flex:1 1 auto;min-width:0;max-width:760px}
   .col-side{flex:0 0 320px;position:sticky;top:96px}
   .col-side .related{margin:0;padding:20px}
@@ -979,6 +1174,15 @@ const PAGE_JS: &str = r#"
     }
   });
 
+  // ficha: parágrafo da Wikipedia
+  const kp = document.querySelector('.kp-abs[data-id]');
+  if (kp) {
+    fetch('/api/entity/summary?id=' + encodeURIComponent(kp.dataset.id))
+      .then(r => r.status === 200 ? r.json() : null)
+      .then(s => { if (s && s.extract) { kp.querySelector('.kp-text').textContent = s.extract; kp.querySelector('.kp-wiki').href = s.url; kp.hidden = false; } })
+      .catch(() => {});
+  }
+
   // compartilhar
   const share = document.getElementById('share');
   if (share && navigator.share) {
@@ -1070,7 +1274,7 @@ mod tests {
         };
         let html = layout(
             "<script>",
-            &results_html(&r, 1, Some(false), &["<b>x</b>".into()]),
+            &results_html(&r, 1, Some(false), &["<b>x</b>".into()], None),
             &ctx,
         );
         // só o nosso próprio <script> pode existir

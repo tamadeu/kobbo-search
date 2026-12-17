@@ -12,6 +12,7 @@ import {
   FileArchive,
   Gauge,
   HardDriveUpload,
+  Library,
   Layers,
   Loader2,
   MoreHorizontal,
@@ -86,11 +87,15 @@ export default function DashboardPage({ me }: { me: Me }) {
 }
 
 function ServeDashboard({ s }: { s?: Stats }) {
+  const action = useAction()
   return (
     <>
       <PageHeader title="Painel" description="Este processo roda só a busca (kobbo-search serve)" />
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard title="No índice" value={fmt(s?.index_docs)} hint="documentos" icon={Database} loading={!s} />
+      </div>
+      <div className="mt-4 max-w-xl">
+        <EntitiesCard s={s} onRun={() => action.mutate({ op: "entities_import" })} busy={action.isPending} />
       </div>
       <p className="text-muted-foreground mt-6 text-sm">
         Os controles do crawler aparecem quando a busca roda dentro do <code>crawl</code> (variável{" "}
@@ -288,6 +293,7 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
           </CardContent>
         </Card>
         <BackupCard s={s} onRun={() => run("backup")} busy={busy} />
+        <EntitiesCard s={s} onRun={() => run("entities_import")} busy={busy} />
         </div>
       </div>
 
@@ -388,6 +394,78 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         </Card>
       </div>
     </>
+  )
+}
+
+function EntitiesCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: boolean }) {
+  const e = s?.entities
+  if (!e) return null
+  const pct = e.total_bytes ? Math.min(100, (e.bytes * 100) / e.total_bytes) : 0
+  const when = e.imported_at
+    ? new Date(e.imported_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" })
+    : null
+  const start = () => {
+    if (
+      window.confirm(
+        "Importar o Wikidata? O dump tem cerca de 140 GB e é lido direto da internet (nada fica salvo além da base filtrada). Leva algumas horas e a busca continua funcionando com a base atual."
+      )
+    )
+      onRun()
+  }
+  return (
+    <Card className="gap-3 py-5">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Library className="size-4" /> Painel de entidades
+        </CardTitle>
+        <CardDescription>Fichas do Wikidata ao lado dos resultados</CardDescription>
+        <CardAction>
+          {e.running ? (
+            <Badge variant="secondary">
+              <Loader2 className="animate-spin" /> importando
+            </Badge>
+          ) : e.available ? (
+            <Badge variant="success">{fmt(e.count)} fichas</Badge>
+          ) : (
+            <Badge variant="secondary">não importado</Badge>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="grid gap-3 text-sm">
+        {e.running && (
+          <div className="grid gap-2">
+            <div className="text-muted-foreground flex justify-between gap-2 text-xs">
+              <span className="truncate">{e.phase}</span>
+              <span className="tabular-nums">
+                {fmtBytes(e.bytes)}
+                {e.total_bytes ? ` de ${fmtBytes(e.total_bytes)}` : ""}
+              </span>
+            </div>
+            <Progress value={pct} />
+            <div className="text-muted-foreground text-xs tabular-nums">
+              {fmt(e.lines)} linhas lidas · {fmt(e.kept)} fichas
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="text-muted-foreground min-w-0">
+            {!e.running && e.error ? (
+              <span className="text-destructive line-clamp-2 break-words">{e.error}</span>
+            ) : when ? (
+              <>
+                Importado em <span className="text-foreground">{when}</span>
+                {e.refresh_days > 0 && <> · atualiza a cada {e.refresh_days} dias</>}
+              </>
+            ) : (
+              "Ainda sem base. A primeira importação leva algumas horas."
+            )}
+          </div>
+          <Button variant="outline" size="sm" disabled={e.running || busy} onClick={start}>
+            {e.available ? "Atualizar" : "Importar"}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 

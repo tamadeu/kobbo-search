@@ -718,8 +718,14 @@ impl Crawler {
                 info!(modelo = a.model(), "resposta com IA ligada");
             }
             let svc2 = svc.clone();
+            let ents = crate::entities::Entities::open(
+                &self.cfg.storage.data_dir,
+                self.cfg.entities.clone(),
+            );
+            ents.spawn_background();
             tokio::spawn(async move {
-                if let Err(e) = crate::server::serve(&addr, svc2, Some(me), ch, answer).await {
+                if let Err(e) = crate::server::serve(&addr, svc2, Some(me), ch, answer, ents).await
+                {
                     warn!("servidor HTTP parou: {e:#}");
                 }
             });

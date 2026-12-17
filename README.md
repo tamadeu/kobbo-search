@@ -140,6 +140,32 @@ KOBBO_URL=http://localhost:8080 npm run dev   # proxy de /admin/api para um craw
 npm run build                                  # gera admin-ui/dist, embutido no próximo cargo build
 ```
 
+## Painel de entidades
+
+A ficha ao lado dos resultados (no celular, acima deles) quando a busca é sobre uma
+entidade conhecida: "Paraná", "quem foi Santos Dumont", "Curitiba".
+
+- **Fatos:** Wikidata (CC0), só das entidades com página na Wikipedia em português.
+- **Resumo:** parágrafo de abertura da Wikipedia (CC BY-SA), buscado quando a ficha aparece
+  e guardado por 30 dias. A ficha sempre mostra o crédito e o link.
+- **Nome ambíguo:** escolhe a entidade mais conhecida (rótulo exato pesa mais que apelido) e
+  lista as outras em "Também pode ser" (`?e=Q…` força uma delas).
+- **Buscas com operadores** (`site:`, aspas, `-palavra`) não mostram ficha.
+
+A base não vem pronta: importe uma vez pelo admin (Painel → Painel de entidades → Importar)
+ou pela linha de comando. O dump do Wikidata (~140 GB comprimido) é lido direto da internet,
+sem ser salvo; se a conexão cair, o download continua de onde parou. A base filtrada fica em
+`/data/entities` (alguns GB) e a busca continua usando a anterior até a nova terminar.
+Ela não entra no backup: em caso de perda, é só importar de novo.
+
+```bash
+kobbo-search entities import                         # ENTITIES_DUMP_URL
+kobbo-search entities import ./amostra.json.gz       # arquivo local (.json ou .json.gz)
+kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
+```
+
+`ENTITIES_REFRESH_DAYS=30` reimporta sozinho a cada 30 dias.
+
 ## Backup
 
 Com o S3 (RustFS) configurado, o crawler faz backup do `/data` a cada `BACKUP_EVERY_HOURS`

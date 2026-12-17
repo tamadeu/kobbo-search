@@ -300,11 +300,15 @@ fn stats_json(st: &AppState) -> serde_json::Value {
                 v["frontier_age_secs"] = age.into();
             }
             v["mode"] = "crawl".into();
+            v["entities"] = serde_json::to_value(st.entities.status()).unwrap_or_default();
             v
         }
-        None => {
-            json!({ "mode": "serve", "index_docs": docs, "version": env!("CARGO_PKG_VERSION") })
-        }
+        None => json!({
+            "mode": "serve",
+            "index_docs": docs,
+            "version": env!("CARGO_PKG_VERSION"),
+            "entities": st.entities.status(),
+        }),
     }
 }
 
@@ -372,6 +376,20 @@ async fn action(
     Json(b): Json<ActionBody>,
 ) -> Response {
     require!(st, headers);
+    if b.op == "entities_import" {
+        // vale também no modo serve: não depende do crawler
+        let src = Some(b.text.trim().to_owned()).filter(|t| !t.is_empty());
+        return if st.entities.clone().spawn_import(src) {
+            no_store(
+                json!({ "ok": true, "message": "Importação iniciada. Leva algumas horas; o andamento aparece no painel." }),
+            )
+        } else {
+            err(
+                StatusCode::CONFLICT,
+                "Já existe uma importação em andamento.",
+            )
+        };
+    }
     let c = match crawler_or_err(&st) {
         Ok(c) => c,
         Err(r) => return r,

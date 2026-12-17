@@ -38,6 +38,8 @@ pub enum Command {
         #[command(flatten)]
         storage: StorageConfig,
         #[command(flatten)]
+        entities: EntitiesConfig,
+        #[command(flatten)]
         llm: LlmConfig,
         #[arg(long, env = "HTTP_ADDR", default_value = "0.0.0.0:8080")]
         addr: String,
@@ -76,11 +78,68 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Painel de entidades (Wikidata + Wikipedia): importar a base e testar o reconhecimento
+    Entities {
+        #[command(flatten)]
+        storage: StorageConfig,
+        #[command(flatten)]
+        entities: EntitiesConfig,
+        #[command(subcommand)]
+        cmd: EntitiesCmd,
+    },
     /// Mostra contadores do estado do crawler
     Stats {
         #[command(flatten)]
         storage: StorageConfig,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EntitiesCmd {
+    /// Importa o dump do Wikidata (URL ou arquivo .json/.json.gz). Pode levar horas;
+    /// com o crawler rodando, prefira o botão no admin.
+    Import {
+        /// Padrão: ENTITIES_DUMP_URL
+        source: Option<String>,
+    },
+    /// Mostra a ficha que uma busca mostraria
+    Lookup { query: String },
+}
+
+/// Painel de entidades (coluna da direita): base do Wikidata e resumos da Wikipedia.
+#[derive(Args, Debug, Clone)]
+pub struct EntitiesConfig {
+    /// Dump do Wikidata lido em fluxo (~140 GB comprimido; nada é salvo além da base filtrada)
+    #[arg(
+        long,
+        env = "ENTITIES_DUMP_URL",
+        default_value = "https://dumps.wikimedia.org/wikidatawiki/entities/latest-all.json.gz"
+    )]
+    pub dump_url: String,
+    /// API do Wikidata, para nomes de entidades citadas que não têm ficha própria ("" = não busca)
+    #[arg(
+        long,
+        env = "WIKIDATA_API",
+        default_value = "https://www.wikidata.org/w/api.php"
+    )]
+    pub wikidata_api: String,
+    /// API da Wikipedia em português, para o parágrafo de abertura
+    #[arg(
+        long,
+        env = "WIKIPEDIA_API",
+        default_value = "https://pt.wikipedia.org/w/api.php"
+    )]
+    pub wikipedia_api: String,
+    /// Reimporta a base a cada N dias (0 = só quando pedir no admin ou na CLI)
+    #[arg(long, env = "ENTITIES_REFRESH_DAYS", default_value_t = 0.0)]
+    pub refresh_days: f64,
+    /// User-Agent nas chamadas à Wikimedia (a política deles pede um contato)
+    #[arg(
+        long,
+        env = "ENTITIES_USER_AGENT",
+        default_value = "KobboSearch/0.1 (+https://kobbo.com.br/bot)"
+    )]
+    pub user_agent: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -209,6 +268,9 @@ pub struct CrawlConfig {
 
     #[command(flatten)]
     pub clickhouse: ClickHouseConfig,
+
+    #[command(flatten)]
+    pub entities: EntitiesConfig,
 }
 
 #[derive(Args, Debug, Clone)]

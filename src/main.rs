@@ -5,6 +5,7 @@ mod clickhouse;
 mod config;
 mod crawler;
 mod embed;
+mod entities;
 mod index;
 mod parse;
 mod query;
@@ -118,10 +119,90 @@ async fn run(cli: Cli) -> Result<()> {
                 println!();
             }
         }
-        Command::Serve { storage, addr, llm } => {
+        Command::Serve {
+            storage,
+            entities,
+            addr,
+            llm,
+        } => {
             let svc = std::sync::Arc::new(open_search(&storage)?);
             let answer = answer::AnswerService::new(llm);
-            server::serve(&addr, svc, None, clickhouse::ClickHouse::disabled(), answer).await?;
+            let ents = entities::Entities::open(&storage.data_dir, entities);
+            ents.spawn_background();
+            server::serve(
+                &addr,
+                svc,
+                None,
+                clickhouse::ClickHouse::disabled(),
+                answer,
+                ents,
+            )
+            .await?;
+        }
+        Command::Entities {
+            storage,
+            entities,
+            cmd,
+        } => {
+            let ents = entities::Entities::open(&storage.data_dir, entities);
+            match cmd {
+                config::EntitiesCmd::Import { source } => {
+                    let src = source.unwrap_or_else(|| ents.status().source.unwrap_or_default());
+                    let src = if src.is_empty() {
+                        "https://dumps.wikimedia.org/wikidatawiki/entities/latest-all.json.gz"
+                            .to_owned()
+                    } else {
+                        src
+                    };
+                    let e2 = ents.clone();
+                    let n = tokio::task::spawn_blocking(move || e2.import_now(&src)).await??;
+                    println!("{n} entidades importadas.");
+                }
+                config::EntitiesCmd::Lookup { query } => {
+                    let db = ents
+                        .db()
+                        .ok_or_else(|| anyhow::anyhow!("base de entidades ainda não importada"))?;
+                    let Some(norm) = entities::entity_query(&query) else {
+                        println!("(busca com operadores: sem ficha)");
+                        return Ok(());
+                    };
+                    for c in db.candidates(&norm).iter().take(5) {
+                        let e = db.get(&c.id);
+                        println!(
+                            "{:<10} {:?} {:>4} wikis  {}",
+                            c.id,
+                            c.kind,
+                            c.sitelinks,
+                            e.map(|e| format!("{} — {}", e.label, e.desc))
+                                .unwrap_or_default()
+                        );
+                    }
+                    match db.link(&norm, None) {
+                        Some(l) => {
+                            println!(
+                                "\nFicha: {} ({}) — {}",
+                                l.entity.label, l.entity.id, l.entity.desc
+                            );
+                            for f in &l.entity.facts {
+                                let label = entities::FACTS
+                                    .iter()
+                                    .find(|(p, _)| *p == f.p)
+                                    .map(|(_, l)| *l)
+                                    .unwrap_or("?");
+                                let vals: Vec<String> = f
+                                    .v
+                                    .iter()
+                                    .filter_map(|v| entities::format_val(&db, v).map(|s| s.text))
+                                    .collect();
+                                if !vals.is_empty() {
+                                    println!("  {label}: {}", vals.join(", "));
+                                }
+                            }
+                        }
+                        None => println!("\nSem ficha para essa busca."),
+                    }
+                }
+            }
         }
         Command::Rank {
             storage,

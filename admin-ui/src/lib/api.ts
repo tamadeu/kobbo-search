@@ -68,6 +68,22 @@ export type Stats = {
     last_bytes: number | null
     last_error: string | null
   }
+  entities?: {
+    available: boolean
+    count: number
+    generation: string | null
+    imported_at: number | null
+    source: string | null
+    running: boolean
+    phase: string
+    bytes: number
+    total_bytes: number
+    lines: number
+    kept: number
+    started_at: number | null
+    error: string | null
+    refresh_days: number
+  }
   frontier_total?: number
   frontier_ready?: number
   frontier_age_secs?: number

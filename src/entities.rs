@@ -1,0 +1,1495 @@
+//! Painel de entidades: a ficha ao lado dos resultados ("Paraná" → estado, capital,
+//! população…). Base aberta, montada uma vez e atualizada de tempos em tempos:
+//!
+//! - fatos do Wikidata (CC0), só das entidades com página na Wikipedia em português;
+//! - o parágrafo de abertura da Wikipedia (CC BY-SA), buscado na hora e guardado em cache.
+//!
+//! O dump do Wikidata (~140 GB comprimido) é lido em fluxo, sem ser salvo em disco: a
+//! conexão é retomada com `Range` se cair. Cada importação gera um RocksDB novo em
+//! `entities/gen-<data>`; o arquivo `entities/CURRENT` aponta a geração em uso e a troca
+//! é atômica (a busca continua usando a anterior até a nova terminar).
+
+use anyhow::{Context, Result, bail};
+use rocksdb::{ColumnFamilyDescriptor, DB, Direction, IteratorMode, Options, WriteBatch};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tracing::{info, warn};
+
+use crate::config::EntitiesConfig;
+use crate::store::now_ms;
+
+const CF_ENT: &str = "ent";
+const CF_NAMES: &str = "names";
+const CF_LABELS: &str = "labels";
+const CF_WIKI: &str = "wiki";
+const CF_META: &str = "meta";
+const ALL_CFS: [&str; 5] = [CF_ENT, CF_NAMES, CF_LABELS, CF_WIKI, CF_META];
+
+/// Resumos da Wikipedia valem 30 dias no cache.
+const WIKI_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// Fatos mostrados na ficha, na ordem de prioridade (rótulo em português).
+pub const FACTS: &[(&str, &str)] = &[
+    ("P36", "Capital"),
+    ("P17", "País"),
+    ("P131", "Localização"),
+    ("P1082", "População"),
+    ("P2046", "Área"),
+    ("P2044", "Altitude"),
+    ("P6", "Chefe de governo"),
+    ("P35", "Chefe de Estado"),
+    ("P37", "Idioma oficial"),
+    ("P38", "Moeda"),
+    ("P569", "Nascimento"),
+    ("P19", "Local de nascimento"),
+    ("P570", "Morte"),
+    ("P20", "Local de morte"),
+    ("P27", "Nacionalidade"),
+    ("P106", "Ocupação"),
+    ("P571", "Fundação"),
+    ("P112", "Fundação por"),
+    ("P159", "Sede"),
+    ("P169", "Diretor executivo"),
+    ("P452", "Setor"),
+    ("P1128", "Funcionários"),
+    ("P50", "Autoria"),
+    ("P57", "Direção"),
+    ("P86", "Composição"),
+    ("P175", "Intérprete"),
+    ("P577", "Lançamento"),
+    ("P136", "Gênero"),
+    ("P2043", "Comprimento"),
+    ("P2048", "Altura"),
+];
+/// Até quantos valores de um mesmo fato guardar (ex: ocupações).
+const MAX_VALUES: usize = 3;
+
+// ---------------------------------------------------------------- modelo
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "k", rename_all = "lowercase")]
+pub enum Val {
+    /// Outra entidade (Q-id)
+    Item {
+        id: String,
+    },
+    /// Número com unidade (Q-id da unidade) e ano de referência (ex: censo)
+    Qty {
+        n: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        year: Option<i32>,
+    },
+    /// Data no formato do Wikidata (+AAAA-MM-DD) e precisão (9 ano, 10 mês, 11 dia)
+    Time {
+        t: String,
+        p: u8,
+    },
+    Text {
+        s: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Fact {
+    pub p: String,
+    pub v: Vec<Val>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Entity {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub desc: String,
+    /// título da página na Wikipedia em português
+    pub title: String,
+    /// em quantas Wikipedias a entidade tem página (medida de popularidade)
+    pub sitelinks: u32,
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub facts: Vec<Fact>,
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(default)]
+    pub coord: Option<(f64, f64)>,
+    /// arquivo do Wikimedia Commons (imagem principal; usada na etapa 2)
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+/// Como o nome casou com a entidade: rótulo > título da Wikipedia > apelido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameKind {
+    Alias = 1,
+    Title = 2,
+    Label = 3,
+}
+
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub id: String,
+    pub kind: NameKind,
+    pub sitelinks: u32,
+}
+
+impl Candidate {
+    fn score(&self) -> f64 {
+        (self.sitelinks.max(1) as f64)
+            * match self.kind {
+                NameKind::Label => 3.0,
+                NameKind::Title => 2.0,
+                NameKind::Alias => 1.0,
+            }
+    }
+}
+
+/// Resultado do reconhecimento: a entidade escolhida e outras que o nome também pode ser.
+pub struct Linked {
+    pub entity: Entity,
+    pub others: Vec<(String, String, String)>, // (id, rótulo, descrição)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Summary {
+    pub extract: String,
+    pub url: String,
+}
+
+/// Normalização dos nomes e das buscas: minúsculas, sem acento, só letras e dígitos.
+pub fn norm_name(s: &str) -> String {
+    let f = crate::vocab::fold(s);
+    let mut out = String::with_capacity(f.len());
+    for w in f
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// Tira o que é pergunta e deixa o nome: "quem foi Santos Dumont?" → "santos dumont".
+pub fn entity_query(q: &str) -> Option<String> {
+    let t = q.trim();
+    // operadores pedem a lista de resultados, não uma ficha
+    if t.contains(':')
+        || t.contains('"')
+        || t.split_whitespace()
+            .any(|w| w.starts_with('-') || w == "OR")
+    {
+        return None;
+    }
+    let mut n = norm_name(t);
+    for p in [
+        "o que e ",
+        "o que sao ",
+        "quem e ",
+        "quem foi ",
+        "quem sao ",
+        "onde fica ",
+        "onde e ",
+        "qual e ",
+        "sobre ",
+    ] {
+        if let Some(r) = n.strip_prefix(p) {
+            n = r.to_owned();
+            break;
+        }
+    }
+    for p in ["o ", "a ", "os ", "as "] {
+        if let Some(r) = n.strip_prefix(p) {
+            n = r.to_owned();
+            break;
+        }
+    }
+    (n.chars().count() >= 2 && n.split(' ').count() <= 8).then_some(n)
+}
+
+/// Título sem o complemento entre parênteses: "Paraná (Argentina)" → "Paraná".
+fn title_base(t: &str) -> &str {
+    match t.rfind(" (") {
+        Some(i) if t.ends_with(')') => &t[..i],
+        _ => t,
+    }
+}
+
+// ---------------------------------------------------------------- leitura do dump
+
+#[derive(Deserialize, Default)]
+struct LV {
+    value: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Langs {
+    pt: Option<LV>,
+    #[serde(rename = "pt-br")]
+    ptbr: Option<LV>,
+    en: Option<LV>,
+}
+
+impl Langs {
+    fn best(self) -> Option<String> {
+        self.pt.or(self.ptbr).or(self.en).map(|l| l.value)
+    }
+    fn pt(self) -> Option<String> {
+        self.pt.or(self.ptbr).map(|l| l.value)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct AliasLangs {
+    pt: Option<Vec<LV>>,
+    #[serde(rename = "pt-br")]
+    ptbr: Option<Vec<LV>>,
+}
+
+#[derive(Deserialize)]
+struct SiteLink {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct RawEntity<'a> {
+    id: String,
+    #[serde(default)]
+    labels: Langs,
+    #[serde(default)]
+    descriptions: Langs,
+    #[serde(default)]
+    aliases: AliasLangs,
+    #[serde(default)]
+    sitelinks: HashMap<String, SiteLink>,
+    #[serde(default, borrow)]
+    claims: HashMap<String, &'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Stmt {
+    mainsnak: Snak,
+    #[serde(default)]
+    rank: String,
+    #[serde(default)]
+    qualifiers: HashMap<String, Vec<Snak>>,
+}
+
+#[derive(Deserialize)]
+struct Snak {
+    #[serde(default)]
+    datavalue: Option<DataValue>,
+}
+
+#[derive(Deserialize)]
+struct DataValue {
+    #[serde(rename = "type")]
+    ty: String,
+    value: serde_json::Value,
+}
+
+fn to_val(dv: &DataValue) -> Option<Val> {
+    let v = &dv.value;
+    match dv.ty.as_str() {
+        "wikibase-entityid" => Some(Val::Item {
+            id: v.get("id")?.as_str()?.to_owned(),
+        }),
+        "quantity" => {
+            let n: f64 = v
+                .get("amount")?
+                .as_str()?
+                .trim_start_matches('+')
+                .parse()
+                .ok()?;
+            let unit = v
+                .get("unit")
+                .and_then(|u| u.as_str())
+                .filter(|u| *u != "1")
+                .and_then(|u| u.rsplit('/').next())
+                .map(str::to_owned);
+            Some(Val::Qty {
+                n,
+                unit,
+                year: None,
+            })
+        }
+        "time" => Some(Val::Time {
+            t: v.get("time")?.as_str()?.to_owned(),
+            p: v.get("precision")?.as_u64()? as u8,
+        }),
+        "string" => Some(Val::Text {
+            s: v.as_str()?.to_owned(),
+        }),
+        "monolingualtext" => Some(Val::Text {
+            s: v.get("text")?.as_str()?.to_owned(),
+        }),
+        "globecoordinate" => Some(Val::Text {
+            s: format!(
+                "{},{}",
+                v.get("latitude")?.as_f64()?,
+                v.get("longitude")?.as_f64()?
+            ),
+        }),
+        _ => None,
+    }
+}
+
+/// Ano de um valor de tempo do Wikidata ("+2022-01-01T00:00:00Z" → 2022).
+fn year_of(t: &str) -> Option<i32> {
+    let neg = t.starts_with('-');
+    let digits: String = t
+        .trim_start_matches(['+', '-'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let y: i32 = digits.parse().ok()?;
+    Some(if neg { -y } else { y })
+}
+
+/// Escolhe os valores atuais de uma propriedade:
+/// descarta os obsoletos, prefere os de rank "preferred", ignora os encerrados (P582)
+/// quando há algum vigente e, para números com data (P585, ex: população), fica com o mais recente.
+fn pick(stmts: Vec<Stmt>) -> Vec<Val> {
+    let mut s: Vec<Stmt> = stmts
+        .into_iter()
+        .filter(|x| x.rank != "deprecated" && x.mainsnak.datavalue.is_some())
+        .collect();
+    if s.iter().any(|x| x.rank == "preferred") {
+        s.retain(|x| x.rank == "preferred");
+    }
+    if s.iter().any(|x| !x.qualifiers.contains_key("P582")) {
+        s.retain(|x| !x.qualifiers.contains_key("P582"));
+    }
+    let when = |x: &Stmt| -> Option<i32> {
+        x.qualifiers
+            .get("P585")?
+            .iter()
+            .find_map(|q| match q.datavalue.as_ref().and_then(to_val) {
+                Some(Val::Time { t, .. }) => year_of(&t),
+                _ => None,
+            })
+    };
+    let mut vals: Vec<(Option<i32>, Val)> = s
+        .iter()
+        .filter_map(|x| {
+            x.mainsnak
+                .datavalue
+                .as_ref()
+                .and_then(to_val)
+                .map(|v| (when(x), v))
+        })
+        .collect();
+    if vals.len() > 1
+        && vals.iter().all(|(_, v)| matches!(v, Val::Qty { .. }))
+        && vals.iter().any(|(y, _)| y.is_some())
+    {
+        vals.sort_by_key(|(y, _)| std::cmp::Reverse(y.unwrap_or(i32::MIN)));
+        vals.truncate(1);
+    }
+    let mut seen = HashSet::new();
+    vals.into_iter()
+        .filter(|(_, v)| seen.insert(serde_json::to_string(v).unwrap_or_default()))
+        .take(MAX_VALUES)
+        .map(|(y, v)| match v {
+            Val::Qty { n, unit, .. } => Val::Qty { n, unit, year: y },
+            v => v,
+        })
+        .collect()
+}
+
+fn claim(raw: &HashMap<String, &RawValue>, p: &str) -> Vec<Val> {
+    raw.get(p)
+        .and_then(|r| serde_json::from_str::<Vec<Stmt>>(r.get()).ok())
+        .map(pick)
+        .unwrap_or_default()
+}
+
+/// Uma linha do dump → entidade (só as que têm página na Wikipedia em português).
+fn parse_line(line: &[u8]) -> Option<(Entity, Vec<String>, Vec<String>)> {
+    let mut l = line;
+    while let Some((&last, rest)) = l.split_last() {
+        if matches!(last, b'\n' | b'\r' | b',' | b' ') {
+            l = rest;
+        } else {
+            break;
+        }
+    }
+    if l.first() != Some(&b'{') {
+        return None;
+    }
+    let raw: RawEntity = serde_json::from_slice(l).ok()?;
+    if !raw.id.starts_with('Q') {
+        return None;
+    }
+    let title = raw.sitelinks.get("ptwiki")?.title.clone();
+    let label = raw
+        .labels
+        .best()
+        .unwrap_or_else(|| title_base(&title).to_owned());
+    let aliases: Vec<String> = raw
+        .aliases
+        .pt
+        .into_iter()
+        .chain(raw.aliases.ptbr)
+        .flatten()
+        .map(|a| a.value)
+        .collect();
+    let types: Vec<String> = claim(&raw.claims, "P31")
+        .into_iter()
+        .filter_map(|v| match v {
+            Val::Item { id } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let mut facts = Vec::new();
+    for (p, _) in FACTS {
+        let v = claim(&raw.claims, p);
+        if !v.is_empty() {
+            facts.push(Fact {
+                p: (*p).to_owned(),
+                v,
+            });
+        }
+    }
+    let first_text = |p: &str| {
+        claim(&raw.claims, p).into_iter().find_map(|v| match v {
+            Val::Text { s } => Some(s),
+            _ => None,
+        })
+    };
+    let website =
+        first_text("P856").filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let coord = first_text("P625").and_then(|s| {
+        let (a, b) = s.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
+    let image = first_text("P18")
+        .or_else(|| first_text("P41"))
+        .or_else(|| first_text("P154"));
+
+    let mut refs: Vec<String> = types.clone();
+    for f in &facts {
+        for v in &f.v {
+            match v {
+                Val::Item { id } => refs.push(id.clone()),
+                Val::Qty { unit: Some(u), .. } => refs.push(u.clone()),
+                _ => {}
+            }
+        }
+    }
+    let e = Entity {
+        id: raw.id,
+        label,
+        desc: raw.descriptions.pt().unwrap_or_default(),
+        title,
+        sitelinks: raw.sitelinks.len() as u32,
+        types,
+        facts,
+        website,
+        coord,
+        image,
+    };
+    Some((e, aliases, refs))
+}
+
+/// Leitor HTTP que retoma o download do ponto em que parou (`Range`) quando a conexão cai.
+struct HttpReader {
+    client: reqwest::blocking::Client,
+    url: String,
+    pos: u64,
+    total: Option<u64>,
+    resp: Option<reqwest::blocking::Response>,
+    failures: u32,
+    counter: Arc<AtomicU64>,
+    total_out: Arc<AtomicU64>,
+}
+
+impl HttpReader {
+    fn new(
+        url: &str,
+        ua: &str,
+        counter: Arc<AtomicU64>,
+        total_out: Arc<AtomicU64>,
+    ) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(ua)
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(None)
+            .build()?;
+        Ok(Self {
+            client,
+            url: url.to_owned(),
+            pos: 0,
+            total: None,
+            resp: None,
+            failures: 0,
+            counter,
+            total_out,
+        })
+    }
+
+    fn connect(&mut self) -> std::io::Result<()> {
+        let mut req = self.client.get(&self.url);
+        if self.pos > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={}-", self.pos));
+        }
+        let resp = req.send().map_err(std::io::Error::other)?;
+        let st = resp.status();
+        if self.pos > 0 && st != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(std::io::Error::other(format!(
+                "o servidor não retomou o download (HTTP {st})"
+            )));
+        }
+        if !st.is_success() {
+            return Err(std::io::Error::other(format!(
+                "HTTP {st} ao baixar {}",
+                self.url
+            )));
+        }
+        if self.total.is_none() {
+            self.total = resp.content_length().map(|l| l + self.pos);
+            self.total_out
+                .store(self.total.unwrap_or(0), Ordering::Relaxed);
+        }
+        self.resp = Some(resp);
+        Ok(())
+    }
+}
+
+impl Read for HttpReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.resp.is_none() {
+                if let Err(e) = self.connect() {
+                    self.failures += 1;
+                    if self.failures > 30 {
+                        return Err(e);
+                    }
+                    warn!(
+                        "download do dump: {e}; tentando de novo ({}/30)",
+                        self.failures
+                    );
+                    std::thread::sleep(Duration::from_secs((self.failures as u64 * 5).min(60)));
+                    continue;
+                }
+            }
+            match self.resp.as_mut().unwrap().read(buf) {
+                Ok(0) => {
+                    if self.total.is_some_and(|t| self.pos < t) {
+                        warn!(
+                            pos = self.pos,
+                            "conexão do dump encerrada antes do fim; retomando"
+                        );
+                        self.resp = None;
+                        continue;
+                    }
+                    return Ok(0);
+                }
+                Ok(n) => {
+                    self.pos += n as u64;
+                    self.failures = 0;
+                    self.counter.store(self.pos, Ordering::Relaxed);
+                    return Ok(n);
+                }
+                Err(e) => {
+                    self.failures += 1;
+                    if self.failures > 30 {
+                        return Err(e);
+                    }
+                    warn!(pos = self.pos, "download do dump: {e}; retomando");
+                    self.resp = None;
+                    std::thread::sleep(Duration::from_secs((self.failures as u64 * 2).min(60)));
+                }
+            }
+        }
+    }
+}
+
+/// Conta os bytes lidos de um arquivo local (progresso).
+struct CountingReader<R> {
+    inner: R,
+    counter: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.counter.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------- base
+
+pub struct EntityDb {
+    db: DB,
+    pub generation: String,
+}
+
+fn open_db(path: &Path) -> Result<DB> {
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+    opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    let cfs = ALL_CFS.map(|n| {
+        let mut o = Options::default();
+        o.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        ColumnFamilyDescriptor::new(n, o)
+    });
+    DB::open_cf_descriptors(&opts, path, cfs).with_context(|| format!("abrindo {}", path.display()))
+}
+
+fn name_key(norm: &str, id: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(norm.len() + id.len() + 1);
+    k.extend_from_slice(norm.as_bytes());
+    k.push(0);
+    k.extend_from_slice(id.as_bytes());
+    k
+}
+
+impl EntityDb {
+    fn cf(&self, name: &str) -> &rocksdb::ColumnFamily {
+        self.db.cf_handle(name).expect("column family")
+    }
+
+    pub fn get(&self, id: &str) -> Option<Entity> {
+        let v = self.db.get_cf(self.cf(CF_ENT), id).ok()??;
+        serde_json::from_slice(&v).ok()
+    }
+
+    /// Rótulo de qualquer entidade citada (das com ficha ou das buscadas na API).
+    pub fn label(&self, id: &str) -> Option<String> {
+        let v = self.db.get_cf(self.cf(CF_LABELS), id).ok()??;
+        String::from_utf8(v).ok()
+    }
+
+    pub fn count(&self) -> u64 {
+        self.meta("count").and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    pub fn meta(&self, k: &str) -> Option<String> {
+        let v = self.db.get_cf(self.cf(CF_META), k).ok()??;
+        String::from_utf8(v).ok()
+    }
+
+    pub fn candidates(&self, norm: &str) -> Vec<Candidate> {
+        let mut prefix = norm.as_bytes().to_vec();
+        prefix.push(0);
+        let mut best: HashMap<String, Candidate> = HashMap::new();
+        let it = self.db.iterator_cf(
+            self.cf(CF_NAMES),
+            IteratorMode::From(&prefix, Direction::Forward),
+        );
+        for item in it.take(500) {
+            let Ok((k, v)) = item else { break };
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            if v.len() != 5 {
+                continue;
+            }
+            let id = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
+            let kind = match v[0] {
+                3 => NameKind::Label,
+                2 => NameKind::Title,
+                _ => NameKind::Alias,
+            };
+            let sitelinks = u32::from_be_bytes([v[1], v[2], v[3], v[4]]);
+            let c = Candidate {
+                id: id.clone(),
+                kind,
+                sitelinks,
+            };
+            match best.get(&id) {
+                Some(old) if old.kind >= kind => {}
+                _ => {
+                    best.insert(id, c);
+                }
+            }
+        }
+        let mut v: Vec<Candidate> = best.into_values().collect();
+        v.sort_by(|a, b| {
+            b.score()
+                .total_cmp(&a.score())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        v
+    }
+
+    /// Reconhece a entidade de uma busca já normalizada (ou a forçada por `?e=Q…`).
+    pub fn link(&self, norm: &str, forced: Option<&str>) -> Option<Linked> {
+        let cands = self.candidates(norm);
+        let entity = match forced {
+            Some(id) if cands.iter().any(|c| c.id == id) => self.get(id)?,
+            _ => {
+                let top = cands.first()?;
+                // nome pouco conhecido casando só por apelido: melhor não arriscar
+                let weak = top.kind == NameKind::Alias && top.sitelinks < 10;
+                if top.sitelinks < 3 || weak {
+                    return None;
+                }
+                self.get(&top.id)?
+            }
+        };
+        let others = cands
+            .iter()
+            .filter(|c| c.id != entity.id && c.sitelinks >= 3)
+            .take(3)
+            .filter_map(|c| self.get(&c.id).map(|e| (e.id, e.label, e.desc)))
+            .collect();
+        Some(Linked { entity, others })
+    }
+
+    fn cached_summary(&self, title: &str) -> Option<(Summary, u64)> {
+        let v = self.db.get_cf(self.cf(CF_WIKI), title).ok()??;
+        let (s, ts): (Summary, u64) = serde_json::from_slice(&v).ok()?;
+        Some((s, ts))
+    }
+
+    fn put_summary(&self, title: &str, s: &Summary) {
+        if let Ok(v) = serde_json::to_vec(&(s, now_ms())) {
+            let _ = self.db.put_cf(self.cf(CF_WIKI), title, v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- serviço
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct EntitiesStatus {
+    pub available: bool,
+    pub count: u64,
+    pub generation: Option<String>,
+    pub imported_at: Option<u64>,
+    pub source: Option<String>,
+    pub running: bool,
+    pub phase: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub lines: u64,
+    pub kept: u64,
+    pub started_at: Option<u64>,
+    pub error: Option<String>,
+    pub refresh_days: f64,
+}
+
+pub struct Entities {
+    base: PathBuf,
+    cfg: EntitiesConfig,
+    cur: RwLock<Option<Arc<EntityDb>>>,
+    running: AtomicBool,
+    bytes: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+    lines: AtomicU64,
+    kept: AtomicU64,
+    state: Mutex<(String, Option<u64>, Option<String>)>, // (fase, início, erro)
+    http: reqwest::Client,
+    wiki_sem: tokio::sync::Semaphore,
+}
+
+impl Entities {
+    pub fn open(data_dir: &Path, cfg: EntitiesConfig) -> Arc<Self> {
+        let base = data_dir.join("entities");
+        let me = Arc::new(Self {
+            http: reqwest::Client::builder()
+                .user_agent(cfg.user_agent.clone())
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap_or_default(),
+            base,
+            cfg,
+            cur: RwLock::new(None),
+            running: AtomicBool::new(false),
+            bytes: Arc::new(AtomicU64::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(0)),
+            lines: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            state: Mutex::new((String::new(), None, None)),
+            wiki_sem: tokio::sync::Semaphore::new(4),
+        });
+        if let Err(e) = me.reload() {
+            warn!("painel de entidades: {e:#}");
+        }
+        me
+    }
+
+    pub fn db(&self) -> Option<Arc<EntityDb>> {
+        self.cur.read().unwrap().clone()
+    }
+
+    fn current_name(&self) -> Option<String> {
+        std::fs::read_to_string(self.base.join("CURRENT"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+    }
+
+    /// Abre a geração apontada por CURRENT, se mudou (importada por este ou outro processo).
+    pub fn reload(&self) -> Result<bool> {
+        let Some(name) = self.current_name() else {
+            return Ok(false);
+        };
+        if self.db().is_some_and(|d| d.generation == name) {
+            return Ok(false);
+        }
+        let db = open_db(&self.base.join(&name))?;
+        let edb = Arc::new(EntityDb {
+            db,
+            generation: name.clone(),
+        });
+        info!(geracao = %name, entidades = edb.count(), "painel de entidades carregado");
+        *self.cur.write().unwrap() = Some(edb);
+        Ok(true)
+    }
+
+    /// Recarrega quando outra importação (CLI) troca a geração; agenda a atualização periódica.
+    pub fn spawn_background(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let m = me.clone();
+                let _ = tokio::task::spawn_blocking(move || m.reload()).await;
+            }
+        });
+        if self.cfg.refresh_days > 0.0 {
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                loop {
+                    let age_ms = me
+                        .db()
+                        .and_then(|d| d.meta("finished_at"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|t| now_ms().saturating_sub(t));
+                    let due = age_ms.is_none_or(|a| a as f64 > me.cfg.refresh_days * 86_400_000.0);
+                    if due {
+                        me.clone().spawn_import(None);
+                    }
+                    tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                }
+            });
+        }
+    }
+
+    pub fn status(&self) -> EntitiesStatus {
+        let db = self.db();
+        let st = self.state.lock().unwrap().clone();
+        EntitiesStatus {
+            available: db.is_some(),
+            count: db.as_ref().map(|d| d.count()).unwrap_or(0),
+            generation: db.as_ref().map(|d| d.generation.clone()),
+            imported_at: db
+                .as_ref()
+                .and_then(|d| d.meta("finished_at"))
+                .and_then(|s| s.parse().ok()),
+            source: db.as_ref().and_then(|d| d.meta("source")),
+            running: self.running.load(Ordering::Relaxed),
+            phase: st.0,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            lines: self.lines.load(Ordering::Relaxed),
+            kept: self.kept.load(Ordering::Relaxed),
+            started_at: st.1,
+            error: st.2,
+            refresh_days: self.cfg.refresh_days,
+        }
+    }
+
+    fn set_phase(&self, p: &str) {
+        info!(fase = p, "importação de entidades");
+        self.state.lock().unwrap().0 = p.to_owned();
+    }
+
+    /// Começa uma importação em segundo plano. Retorna false se já houver uma rodando.
+    pub fn spawn_import(self: Arc<Self>, source: Option<String>) -> bool {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        tokio::task::spawn_blocking(move || {
+            let src = source.unwrap_or_else(|| self.cfg.dump_url.clone());
+            if let Err(e) = self.import_now(&src) {
+                warn!("importação de entidades falhou: {e:#}");
+            }
+        });
+        true
+    }
+
+    /// Importa (bloqueante). Usado pela CLI e pela tarefa em segundo plano.
+    pub fn import_now(&self, source: &str) -> Result<u64> {
+        self.running.store(true, Ordering::SeqCst);
+        {
+            let mut s = self.state.lock().unwrap();
+            *s = ("baixando e lendo o dump".into(), Some(now_ms()), None);
+        }
+        for c in [&self.lines, &self.kept] {
+            c.store(0, Ordering::Relaxed);
+        }
+        self.bytes.store(0, Ordering::Relaxed);
+        self.total_bytes.store(0, Ordering::Relaxed);
+        let r = self.import_inner(source);
+        {
+            let mut s = self.state.lock().unwrap();
+            match &r {
+                Ok(_) => s.0 = "concluída".into(),
+                Err(e) => {
+                    s.0 = "falhou".into();
+                    s.2 = Some(format!("{e:#}"));
+                }
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        r
+    }
+
+    fn import_inner(&self, source: &str) -> Result<u64> {
+        std::fs::create_dir_all(&self.base)?;
+        let generation = format!("gen-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
+        let dir = self.base.join(&generation);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        let db = open_db(&dir)?;
+        let edb = EntityDb {
+            db,
+            generation: generation.clone(),
+        };
+
+        let is_http = source.starts_with("http://") || source.starts_with("https://");
+        let raw: Box<dyn Read + Send> = if is_http {
+            Box::new(HttpReader::new(
+                source,
+                &self.cfg.user_agent,
+                self.bytes.clone(),
+                self.total_bytes.clone(),
+            )?)
+        } else {
+            let f = std::fs::File::open(source).with_context(|| format!("abrindo {source}"))?;
+            self.total_bytes.store(
+                f.metadata().map(|m| m.len()).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            Box::new(CountingReader {
+                inner: f,
+                counter: self.bytes.clone(),
+            })
+        };
+        let raw = BufReader::with_capacity(1 << 20, raw);
+        let gz = source.ends_with(".gz") || is_http;
+        let mut lines: Box<dyn BufRead> = if gz {
+            Box::new(BufReader::with_capacity(
+                4 << 20,
+                flate2::bufread::MultiGzDecoder::new(raw),
+            ))
+        } else {
+            Box::new(raw)
+        };
+
+        let finder = memchr::memmem::Finder::new(b"\"ptwiki\"");
+        let (ent, names, labels) = (edb.cf(CF_ENT), edb.cf(CF_NAMES), edb.cf(CF_LABELS));
+        let mut batch = WriteBatch::default();
+        let mut kept_ids: HashSet<String> = HashSet::new();
+        let mut refs: HashSet<String> = HashSet::new();
+        let mut buf = Vec::with_capacity(1 << 20);
+        let mut n_lines = 0u64;
+        loop {
+            buf.clear();
+            if lines.read_until(b'\n', &mut buf)? == 0 {
+                break;
+            }
+            n_lines += 1;
+            if n_lines % 4096 == 0 {
+                self.lines.store(n_lines, Ordering::Relaxed);
+            }
+            if finder.find(&buf).is_none() {
+                continue;
+            }
+            let Some((e, aliases, r)) = parse_line(&buf) else {
+                continue;
+            };
+            refs.extend(r);
+            let sl = e.sitelinks.to_be_bytes();
+            let mut add_name = |n: &str, kind: NameKind| {
+                let norm = norm_name(n);
+                if !norm.is_empty() && norm.len() < 200 {
+                    batch.put_cf(
+                        names,
+                        name_key(&norm, &e.id),
+                        [kind as u8, sl[0], sl[1], sl[2], sl[3]],
+                    );
+                }
+            };
+            // mesma chave grava por cima: do mais fraco para o mais forte
+            for a in &aliases {
+                add_name(a, NameKind::Alias);
+            }
+            add_name(title_base(&e.title), NameKind::Title);
+            add_name(&e.label, NameKind::Label);
+            batch.put_cf(labels, &e.id, e.label.as_bytes());
+            batch.put_cf(ent, &e.id, serde_json::to_vec(&e)?);
+            kept_ids.insert(e.id);
+            if batch.len() >= 20_000 {
+                edb.db.write(std::mem::take(&mut batch))?;
+            }
+            self.kept.store(kept_ids.len() as u64, Ordering::Relaxed);
+        }
+        edb.db.write(batch)?;
+        self.lines.store(n_lines, Ordering::Relaxed);
+        if kept_ids.is_empty() {
+            drop(edb);
+            let _ = std::fs::remove_dir_all(&dir);
+            bail!("nenhuma entidade com página na Wikipedia em português encontrada em {source}");
+        }
+
+        // rótulos das entidades citadas que não têm ficha própria (tipos, unidades…)
+        let missing: Vec<String> = refs.into_iter().filter(|r| !kept_ids.contains(r)).collect();
+        self.set_phase(&format!("buscando {} nomes no Wikidata", missing.len()));
+        if let Err(e) = self.fetch_labels(&edb, &missing) {
+            warn!("nomes faltantes do Wikidata: {e:#} (a ficha mostra só os que já tem)");
+        }
+
+        self.set_phase("compactando a base");
+        let count = kept_ids.len() as u64;
+        for (k, v) in [
+            ("count", count.to_string()),
+            ("source", source.to_owned()),
+            ("finished_at", now_ms().to_string()),
+            ("lines", n_lines.to_string()),
+        ] {
+            edb.db.put_cf(edb.cf(CF_META), k, v)?;
+        }
+        for cf in [CF_ENT, CF_NAMES, CF_LABELS] {
+            edb.db
+                .compact_range_cf(edb.cf(cf), None::<&[u8]>, None::<&[u8]>);
+        }
+        edb.db.flush()?;
+        drop(edb);
+
+        // troca atômica: escreve CURRENT e abre a nova geração
+        let tmp = self.base.join("CURRENT.tmp");
+        std::fs::write(&tmp, &generation)?;
+        std::fs::rename(&tmp, self.base.join("CURRENT"))?;
+        self.reload()?;
+        self.cleanup_old(&generation);
+        info!(entidades = count, linhas = n_lines, geracao = %generation, "importação de entidades concluída");
+        Ok(count)
+    }
+
+    /// Apaga gerações antigas (depois de um tempo, para buscas em andamento terminarem).
+    fn cleanup_old(&self, keep: &str) {
+        let base = self.base.clone();
+        let keep = keep.to_owned();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(120));
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("gen-") && name != keep {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        });
+    }
+
+    fn fetch_labels(&self, edb: &EntityDb, ids: &[String]) -> Result<()> {
+        if ids.is_empty() || self.cfg.wikidata_api.is_empty() {
+            return Ok(());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(self.cfg.user_agent.clone())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let cf = edb.cf(CF_LABELS);
+        for chunk in ids.chunks(50) {
+            let url = format!(
+                "{}?action=wbgetentities&format=json&formatversion=2&props=labels&languages=pt|pt-br|en&ids={}",
+                self.cfg.wikidata_api,
+                chunk.join("|")
+            );
+            let mut tries = 0;
+            let v: serde_json::Value = loop {
+                match client
+                    .get(&url)
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .and_then(|r| r.json())
+                {
+                    Ok(v) => break v,
+                    Err(e) if tries < 3 => {
+                        tries += 1;
+                        warn!("wbgetentities: {e}; tentando de novo");
+                        std::thread::sleep(Duration::from_secs(5 * tries));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let mut batch = WriteBatch::default();
+            if let Some(ents) = v.get("entities").and_then(|e| e.as_object()) {
+                for (id, e) in ents {
+                    let l = e.get("labels");
+                    let pick = ["pt", "pt-br", "en"]
+                        .iter()
+                        .find_map(|lang| l?.get(lang)?.get("value")?.as_str());
+                    if let Some(label) = pick {
+                        batch.put_cf(cf, id, label.as_bytes());
+                    }
+                }
+            }
+            edb.db.write(batch)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    /// Parágrafo de abertura da Wikipedia (cache de 30 dias).
+    pub async fn summary(&self, id: &str) -> Result<Option<Summary>> {
+        let Some(db) = self.db() else { return Ok(None) };
+        let Some(e) = db.get(id) else { return Ok(None) };
+        if let Some((s, ts)) = db.cached_summary(&e.title) {
+            if now_ms().saturating_sub(ts) < WIKI_TTL_MS {
+                return Ok(Some(s).filter(|s| !s.extract.is_empty()));
+            }
+        }
+        let _permit = self.wiki_sem.acquire().await?;
+        let resp: serde_json::Value = self
+            .http
+            .get(&self.cfg.wikipedia_api)
+            .query(&[
+                ("action", "query"),
+                ("format", "json"),
+                ("formatversion", "2"),
+                ("prop", "extracts"),
+                ("exintro", "1"),
+                ("explaintext", "1"),
+                ("exsentences", "4"),
+                ("redirects", "1"),
+                ("titles", e.title.as_str()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let extract = resp
+            .pointer("/query/pages/0/extract")
+            .and_then(|v| v.as_str())
+            .map(clean_extract)
+            .unwrap_or_default();
+        let s = Summary {
+            extract,
+            url: self.wiki_url(&e.title),
+        };
+        db.put_summary(&e.title, &s);
+        Ok(Some(s).filter(|s| !s.extract.is_empty()))
+    }
+
+    pub fn wiki_url(&self, title: &str) -> String {
+        let base = self
+            .cfg
+            .wikipedia_api
+            .trim_end_matches("/w/api.php")
+            .trim_end_matches('/');
+        let path: String = url::form_urlencoded::byte_serialize(title.replace(' ', "_").as_bytes())
+            .collect::<String>()
+            .replace("%2F", "/")
+            .replace("%3A", ":");
+        format!("{base}/wiki/{path}")
+    }
+}
+
+/// Limpa o texto vindo da Wikipedia: parênteses vazios de pronúncia, espaços duplos e
+/// tamanho máximo (corta numa frase).
+fn clean_extract(s: &str) -> String {
+    let mut t = s.replace("( )", "").replace("()", "").replace("  ", " ");
+    t = t.lines().next().unwrap_or("").trim().to_owned();
+    if t.chars().count() > 600 {
+        let cut: String = t.chars().take(600).collect();
+        t = match cut.rfind(". ") {
+            Some(i) if i > 200 => cut[..=i].to_owned(),
+            _ => format!("{}…", cut.trim_end()),
+        };
+    }
+    t
+}
+
+// ---------------------------------------------------------------- formatação
+
+const MONTHS: [&str; 12] = [
+    "janeiro",
+    "fevereiro",
+    "março",
+    "abril",
+    "maio",
+    "junho",
+    "julho",
+    "agosto",
+    "setembro",
+    "outubro",
+    "novembro",
+    "dezembro",
+];
+
+/// Data do Wikidata por extenso em português, conforme a precisão.
+pub fn format_time(t: &str, p: u8) -> Option<String> {
+    let y = year_of(t)?;
+    let rest = t.trim_start_matches(['+', '-']);
+    let mut parts = rest.split(['-', 'T']);
+    let _ = parts.next();
+    let m: usize = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    let year = if y < 0 {
+        format!("{} a.C.", -y)
+    } else {
+        y.to_string()
+    };
+    Some(match p {
+        11 if (1..=12).contains(&m) && d > 0 => format!("{d} de {} de {year}", MONTHS[m - 1]),
+        10 if (1..=12).contains(&m) => format!("{} de {year}", MONTHS[m - 1]),
+        9 => year,
+        8 => format!("década de {}", y - y.rem_euclid(10)),
+        7 if y > 0 => format!("século {}", roman(((y - 1) / 100 + 1) as u32)),
+        _ => return None,
+    })
+}
+
+fn roman(mut n: u32) -> String {
+    let table = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut s = String::new();
+    for (v, r) in table {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}
+
+/// Número no padrão brasileiro (1.234.567 ou 199.298,5).
+pub fn format_number(n: f64) -> String {
+    let neg = n < 0.0;
+    let n = n.abs();
+    let int = n.trunc() as u64;
+    let frac = n - n.trunc();
+    let s = int.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    if frac >= 0.05 && int < 100_000 {
+        out.push_str(&format!(",{}", ((frac * 10.0).round() as u64).min(9)));
+    }
+    if neg { format!("-{out}") } else { out }
+}
+
+/// Unidades conhecidas: Q-id → (símbolo, fator para converter).
+fn unit_of(q: &str) -> Option<(&'static str, f64)> {
+    Some(match q {
+        "Q712226" => ("km²", 1.0),
+        "Q35852" => ("km²", 0.01), // hectare
+        "Q25343" => ("m²", 1.0),
+        "Q11573" => ("m", 1.0),
+        "Q828224" => ("km", 1.0),
+        "Q174728" => ("cm", 1.0),
+        "Q11570" => ("kg", 1.0),
+        "Q199462" => ("R$", 1.0),
+        "Q4917" => ("US$", 1.0),
+        "Q4916" => ("€", 1.0),
+        _ => return None,
+    })
+}
+
+/// Valor pronto para exibir: texto e, se for outra entidade, o id para virar link.
+pub struct Shown {
+    pub text: String,
+    pub link: Option<String>,
+}
+
+pub fn format_val(db: &EntityDb, v: &Val) -> Option<Shown> {
+    Some(match v {
+        Val::Item { id } => Shown {
+            text: db.label(id)?,
+            link: db.get(id).map(|_| id.clone()),
+        },
+        Val::Qty { n, unit, year } => {
+            let txt = match unit.as_deref() {
+                None => format_number(*n),
+                Some(u) => {
+                    let (sym, f) = unit_of(u)?;
+                    if sym.ends_with('$') || sym == "€" {
+                        format!("{sym} {}", format_number(n * f))
+                    } else {
+                        format!("{} {sym}", format_number(n * f))
+                    }
+                }
+            };
+            Shown {
+                text: match year {
+                    Some(y) => format!("{txt} ({y})"),
+                    None => txt,
+                },
+                link: None,
+            }
+        }
+        Val::Time { t, p } => Shown {
+            text: format_time(t, *p)?,
+            link: None,
+        },
+        Val::Text { s } => Shown {
+            text: s.clone(),
+            link: None,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(json: &str) -> Vec<u8> {
+        format!("{json},\n").into_bytes()
+    }
+
+    const PR: &str = r#"{"type":"item","id":"Q15499","labels":{"pt":{"language":"pt","value":"Paraná"},"en":{"language":"en","value":"Paraná"}},"descriptions":{"pt":{"language":"pt","value":"unidade federativa do Brasil"}},"aliases":{"pt":[{"language":"pt","value":"PR"}]},"sitelinks":{"ptwiki":{"site":"ptwiki","title":"Paraná","badges":[]},"enwiki":{"site":"enwiki","title":"Paraná (state)","badges":[]}},"claims":{"P31":[{"mainsnak":{"snaktype":"value","property":"P31","datavalue":{"value":{"entity-type":"item","id":"Q485258"},"type":"wikibase-entityid"}},"rank":"normal"}],"P36":[{"mainsnak":{"snaktype":"value","property":"P36","datavalue":{"value":{"entity-type":"item","id":"Q4361"},"type":"wikibase-entityid"}},"rank":"normal"}],"P1082":[{"mainsnak":{"datavalue":{"value":{"amount":"+10444526","unit":"1"},"type":"quantity"}},"rank":"normal","qualifiers":{"P585":[{"datavalue":{"value":{"time":"+2010-00-00T00:00:00Z","precision":9},"type":"time"}}]}},{"mainsnak":{"datavalue":{"value":{"amount":"+11444380","unit":"1"},"type":"quantity"}},"rank":"normal","qualifiers":{"P585":[{"datavalue":{"value":{"time":"+2022-00-00T00:00:00Z","precision":9},"type":"time"}}]}}],"P2046":[{"mainsnak":{"datavalue":{"value":{"amount":"+199298","unit":"http://www.wikidata.org/entity/Q712226"},"type":"quantity"}},"rank":"normal"}],"P6":[{"mainsnak":{"datavalue":{"value":{"id":"Q1"},"type":"wikibase-entityid"}},"rank":"normal","qualifiers":{"P582":[{"datavalue":{"value":{"time":"+2018-00-00T00:00:00Z","precision":9},"type":"time"}}]}},{"mainsnak":{"datavalue":{"value":{"id":"Q2"},"type":"wikibase-entityid"}},"rank":"normal"}],"P571":[{"mainsnak":{"datavalue":{"value":{"time":"+1853-12-29T00:00:00Z","precision":11},"type":"time"}},"rank":"normal"}],"P856":[{"mainsnak":{"datavalue":{"value":"https://www.parana.pr.gov.br","type":"string"}},"rank":"normal"}],"P625":[{"mainsnak":{"datavalue":{"value":{"latitude":-24.6,"longitude":-51.4},"type":"globecoordinate"}},"rank":"normal"}]}}"#;
+
+    #[test]
+    fn parses_dump_line_and_picks_current_values() {
+        let (e, aliases, refs) = parse_line(&line(PR)).expect("entidade");
+        assert_eq!(e.id, "Q15499");
+        assert_eq!(e.label, "Paraná");
+        assert_eq!(e.title, "Paraná");
+        assert_eq!(e.sitelinks, 2);
+        assert_eq!(e.types, vec!["Q485258"]);
+        assert_eq!(e.website.as_deref(), Some("https://www.parana.pr.gov.br"));
+        assert_eq!(e.coord, Some((-24.6, -51.4)));
+        let pop = e.facts.iter().find(|f| f.p == "P1082").unwrap();
+        assert_eq!(
+            pop.v,
+            vec![Val::Qty {
+                n: 11444380.0,
+                unit: None,
+                year: Some(2022)
+            }]
+        );
+        // governador encerrado (P582) cede lugar ao atual
+        let gov = e.facts.iter().find(|f| f.p == "P6").unwrap();
+        assert_eq!(gov.v, vec![Val::Item { id: "Q2".into() }]);
+        assert_eq!(aliases, vec!["PR"]);
+        assert!(refs.contains(&"Q4361".to_string()) && refs.contains(&"Q712226".to_string()));
+    }
+
+    #[test]
+    fn skips_entities_without_ptwiki() {
+        let no_pt = r#"{"type":"item","id":"Q9","labels":{"en":{"language":"en","value":"X"}},"sitelinks":{"enwiki":{"site":"enwiki","title":"X"}},"claims":{}}"#;
+        assert!(parse_line(&line(no_pt)).is_none());
+        assert!(parse_line(b"[\n").is_none());
+    }
+
+    #[test]
+    fn formats_values_in_portuguese() {
+        assert_eq!(
+            format_time("+1853-12-29T00:00:00Z", 11).unwrap(),
+            "29 de dezembro de 1853"
+        );
+        assert_eq!(
+            format_time("+1500-04-00T00:00:00Z", 10).unwrap(),
+            "abril de 1500"
+        );
+        assert_eq!(format_time("-0044-03-15T00:00:00Z", 9).unwrap(), "44 a.C.");
+        assert_eq!(
+            format_time("+1801-00-00T00:00:00Z", 7).unwrap(),
+            "século XIX"
+        );
+        assert_eq!(format_number(11444380.0), "11.444.380");
+        assert_eq!(format_number(199298.0), "199.298");
+        assert_eq!(format_number(1.5), "1,5");
+    }
+
+    #[test]
+    fn query_normalization() {
+        assert_eq!(
+            entity_query("Quem foi Santos Dumont?").unwrap(),
+            "santos dumont"
+        );
+        assert_eq!(entity_query("o que é o Paraná").unwrap(), "parana");
+        assert!(entity_query("site:gov.br paraná").is_none());
+        assert!(entity_query("\"paraná\"").is_none());
+        assert_eq!(title_base("Paraná (Argentina)"), "Paraná");
+    }
+
+    #[test]
+    fn imports_file_and_links_with_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PR.replace(
+            r#""enwiki":{"site":"enwiki","title":"Paraná (state)","badges":[]}"#,
+            &(0..40)
+                .map(|i| format!(r#""w{i}wiki":{{"title":"x"}}"#))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let river = r#"{"type":"item","id":"Q127892","labels":{"pt":{"value":"rio Paraná"}},"descriptions":{"pt":{"value":"rio da América do Sul"}},"aliases":{"pt":[{"value":"Paraná"}]},"sitelinks":{"ptwiki":{"title":"Rio Paraná"},"a":{"title":"x"},"b":{"title":"x"},"c":{"title":"x"},"d":{"title":"x"},"e":{"title":"x"},"f":{"title":"x"},"g":{"title":"x"},"h":{"title":"x"},"i":{"title":"x"},"j":{"title":"x"},"k":{"title":"x"}},"claims":{}}"#;
+        let curitiba = r#"{"type":"item","id":"Q4361","labels":{"pt":{"value":"Curitiba"}},"descriptions":{"pt":{"value":"capital do Paraná"}},"sitelinks":{"ptwiki":{"title":"Curitiba"},"a":{"title":"x"},"b":{"title":"x"}},"claims":{}}"#;
+        let path = dir.path().join("dump.json");
+        std::fs::write(&path, format!("[\n{state},\n{river},\n{curitiba}\n]\n")).unwrap();
+
+        let cfg = EntitiesConfig {
+            dump_url: String::new(),
+            wikidata_api: String::new(),
+            wikipedia_api: "https://pt.wikipedia.org/w/api.php".into(),
+            refresh_days: 0.0,
+            user_agent: "teste".into(),
+        };
+        let ents = Entities::open(dir.path(), cfg);
+        assert_eq!(ents.import_now(path.to_str().unwrap()).unwrap(), 3);
+        let db = ents.db().expect("geração carregada");
+
+        let l = db.link("parana", None).expect("ficha");
+        assert_eq!(l.entity.id, "Q15499");
+        assert_eq!(l.others.len(), 1);
+        assert_eq!(l.others[0].0, "Q127892");
+        // forçando a outra opção
+        assert_eq!(
+            db.link("parana", Some("Q127892")).unwrap().entity.id,
+            "Q127892"
+        );
+        assert_eq!(db.link("rio parana", None).unwrap().entity.id, "Q127892");
+        // Curitiba tem só 3 Wikipedias: aparece, e vira link na ficha do estado
+        let shown = format_val(&db, &Val::Item { id: "Q4361".into() }).unwrap();
+        assert_eq!(
+            (shown.text.as_str(), shown.link.as_deref()),
+            ("Curitiba", Some("Q4361"))
+        );
+        assert!(db.link("nada disso", None).is_none());
+        assert_eq!(
+            ents.wiki_url("Paraná (Argentina)"),
+            "https://pt.wikipedia.org/wiki/Paran%C3%A1_%28Argentina%29"
+        );
+    }
+}
