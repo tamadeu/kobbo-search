@@ -6,6 +6,7 @@ mod config;
 mod crawler;
 mod embed;
 mod entities;
+mod eval;
 mod index;
 mod monitor;
 mod parse;
@@ -15,6 +16,7 @@ mod ratelimit;
 mod robots;
 mod s3;
 mod server;
+mod settings;
 mod signals;
 mod simhash;
 mod sitemap;
@@ -371,7 +373,7 @@ impl backup::Snapshot for OfflineSnapshot {
                 }
             }
         }
-        for f in ["vocab.tsv", "hostrank.tsv"] {
+        for f in ["vocab.tsv", "hostrank.tsv", settings::FILE] {
             if st.data_dir.join(f).exists() {
                 std::fs::copy(st.data_dir.join(f), dir.join(f))?;
             }

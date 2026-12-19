@@ -255,14 +255,31 @@ impl SearchService {
 
     /// Busca com correção: se nada for encontrado e houver grafia melhor, busca por ela.
     pub fn search(&self, raw: &str, offset: usize, limit: usize) -> Result<SearchResults> {
+        self.search_with(raw, offset, limit, None)
+    }
+
+    /// Similaridade mínima da semântica agora (`None` sem busca semântica carregada).
+    pub fn semantic_min_sim(&self) -> Option<f32> {
+        self.semantic.get().map(|s| s.min_sim())
+    }
+
+    /// Como `search`, com um piso próprio para a semântica (o admin usa um piso mais baixo
+    /// na avaliação, para ver resultados que ficariam logo abaixo do corte).
+    pub fn search_with(
+        &self,
+        raw: &str,
+        offset: usize,
+        limit: usize,
+        min_sim: Option<f32>,
+    ) -> Result<SearchResults> {
         let started = std::time::Instant::now();
         let parsed = query::parse(raw);
         let correction = self.correction(raw, &parsed);
-        let mut res = self.search_parsed(raw, &parsed, offset, limit)?;
+        let mut res = self.search_parsed(raw, &parsed, offset, limit, min_sim)?;
         if res.total == 0 {
             if let Some(c) = &correction {
                 let p2 = query::parse(c);
-                let mut r2 = self.search_parsed(c, &p2, offset, limit)?;
+                let mut r2 = self.search_parsed(c, &p2, offset, limit, min_sim)?;
                 if r2.total > 0 {
                     r2.corrected_from = Some(raw.trim().to_owned());
                     r2.took_ms = started.elapsed().as_millis() as u64;
@@ -301,6 +318,7 @@ impl SearchService {
         parsed: &ParsedQuery,
         offset: usize,
         limit: usize,
+        min_sim: Option<f32>,
     ) -> Result<SearchResults> {
         let f = self.fields;
         let mut res = SearchResults {
@@ -391,12 +409,13 @@ impl SearchService {
         let mut sem_only = 0usize;
         if let (Some(sem), false) = (self.semantic.get(), parsed.semantic.is_empty()) {
             res.semantic = true;
+            let floor = min_sim.unwrap_or_else(|| sem.min_sim());
             let qv = sem.embedder.embed_query(&parsed.semantic)?;
             let near: Vec<(String, f32)> = sem
                 .vectors
                 .search(&qv, SEMANTIC_CANDIDATES)?
                 .into_iter()
-                .filter(|(_, sim)| *sim >= sem.min_sim)
+                .filter(|(_, sim)| *sim >= floor)
                 .collect();
             if !near.is_empty() {
                 // da URL para o documento, aplicando os mesmos filtros/frases/exclusões

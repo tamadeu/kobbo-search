@@ -156,3 +156,53 @@ export type SearchesReport =
     }
 
 export type ActionResult = { ok: true; message: string }
+
+export type EvalCalPoint = { threshold: number; kept: number; good: number; precision: number | null }
+export type EvalRun = {
+  ts: string
+  version: string
+  trigger: string
+  queries: number
+  ndcg: number | null
+  coverage: number | null
+  min_sim: number | null
+}
+export type EvalRunDetail = EvalRun & { per_query: { query: string; ndcg: number; judged_top: number }[] }
+export type EvalOverview =
+  | { enabled: false }
+  | {
+      enabled: true
+      min_sim: number | null
+      can_set_min_sim: boolean
+      judgments: number
+      queries: number
+      calibration: {
+        labeled: number
+        points: EvalCalPoint[]
+        recommended: number | null
+        target: number
+        min_labels: number
+      }
+      runs: EvalRun[]
+      last: EvalRunDetail | null
+      queue: { query: string; count: number }[]
+      zero: { searches: number; rate: number } | null
+    }
+export type EvalHit = {
+  url: string
+  host: string
+  title: string
+  snippet: string
+  bm25: number | null
+  semantic: number | null
+  sem_only: boolean
+  below: boolean
+  grade: number | null
+}
+export type EvalQuery = {
+  query: string
+  corrected_from: string | null
+  min_sim: number | null
+  floor: number | null
+  hits: EvalHit[]
+}

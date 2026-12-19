@@ -4,7 +4,7 @@
 //!   backups/<AAAAMMDDTHHMMSSZ>/rocksdb/...      checkpoint consistente do RocksDB
 //!   backups/<nome>/index-v2/...                 segmentos do Tantivy (após commit)
 //!   backups/<nome>/vectors/...                  índice HNSW + urls.log
-//!   backups/<nome>/vocab.tsv, hostrank.tsv
+//!   backups/<nome>/vocab.tsv, hostrank.tsv, settings.json
 //!   backups/<nome>/manifest.json                gravado por último: backup completo
 //!
 //! Um backup sem manifest está incompleto (interrompido) e é ignorado/limpo.
@@ -208,12 +208,13 @@ async fn prune(store: &Store, keep: usize) -> Result<usize> {
 }
 
 /// Pastas/arquivos do DATA_DIR que um restore substitui.
-const RESTORED: [&str; 5] = [
+const RESTORED: [&str; 6] = [
     "rocksdb",
     "index-v2",
     "vectors",
     "vocab.tsv",
     "hostrank.tsv",
+    crate::settings::FILE,
 ];
 
 pub fn has_data(storage: &StorageConfig) -> bool {

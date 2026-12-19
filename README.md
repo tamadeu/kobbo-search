@@ -197,6 +197,21 @@ kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a bus
 
 `ENTITIES_REFRESH_DAYS=30` reimporta sozinho a cada 30 dias.
 
+## Avaliação da busca
+
+Em **Admin → Avaliação** você dá notas (Ruim, Parcial, Boa) aos resultados das buscas reais mais
+feitas. As notas ficam no ClickHouse (`eval_judgments`) e alimentam:
+
+- **NDCG@10**: o quanto a ordem atual põe os bons resultados no topo (1 = ideal). É calculada
+  3 minutos depois de cada deploy e quando você pede, com histórico em `eval_runs` e a lista
+  das piores buscas. A cobertura mostra quantos dos 10 primeiros resultados têm nota: abaixo de
+  ~70% a nota é pouco confiável e vale avaliar mais.
+- **Calibração do `SEMANTIC_MIN_SIM`**: além dos 10 resultados de hoje, a tela mostra alguns que
+  vêm só da semântica e ficariam logo abaixo do corte. Com 20+ notas nesses resultados, o admin
+  recomenda o menor corte em que pelo menos 70% dos semânticos são bons, e o botão **Aplicar**
+  muda o corte na hora. O valor fica em `$DATA_DIR/settings.json` (entra no backup) e vale mais
+  que a variável `SEMANTIC_MIN_SIM` depois de reiniciar.
+
 ## Métricas e alertas
 
 **Alertas embutidos**, sem Prometheus: a cada minuto o backend confere o serviço e avisa pelo

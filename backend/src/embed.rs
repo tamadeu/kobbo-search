@@ -18,8 +18,28 @@ use tracing::info;
 pub struct Semantic {
     pub embedder: Embedder,
     pub vectors: crate::vectors::VectorIndex,
-    /// Similaridade mínima para um vizinho entrar nos resultados
-    pub min_sim: f32,
+    /// Similaridade mínima para um vizinho entrar nos resultados (bits de um f32;
+    /// o admin muda sem redeploy)
+    min_sim: std::sync::atomic::AtomicU32,
+}
+
+impl Semantic {
+    pub fn new(embedder: Embedder, vectors: crate::vectors::VectorIndex, min_sim: f32) -> Self {
+        Semantic {
+            embedder,
+            vectors,
+            min_sim: std::sync::atomic::AtomicU32::new(min_sim.to_bits()),
+        }
+    }
+
+    pub fn min_sim(&self) -> f32 {
+        f32::from_bits(self.min_sim.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set_min_sim(&self, v: f32) {
+        self.min_sim
+            .store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];

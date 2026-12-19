@@ -73,3 +73,32 @@ TTL toDateTime(ts) + INTERVAL 365 DAY;
 -- Hosts com mais erros:    SELECT host, countIf(error != '') e, count() t FROM kobbo_search.crawl_log GROUP BY host ORDER BY e DESC LIMIT 20;
 -- Buscas sem resultado:    SELECT norm, count() c FROM kobbo_search.search_log WHERE results = 0 GROUP BY norm ORDER BY c DESC LIMIT 30;
 -- Hosts mais referenciados: SELECT dst_host, uniqExact(src_host) refs FROM kobbo_search.links FINAL GROUP BY dst_host ORDER BY refs DESC LIMIT 50;
+
+-- Avaliação da busca: notas dadas no admin (0 ruim, 1 parcial, 2 boa; -1 = nota apagada).
+-- sim = similaridade semântica do resultado na hora da nota (-1 se não veio da semântica).
+CREATE TABLE IF NOT EXISTS kobbo_search.eval_judgments
+(
+    ts       DateTime64(3, 'UTC'),
+    query    String,
+    norm     String,
+    url      String,
+    grade    Int8,
+    sim      Float32,
+    sem_only UInt8
+)
+ENGINE = ReplacingMergeTree(ts)
+ORDER BY (norm, url);
+
+-- Uma linha por cálculo da nota (a cada deploy e quando pedido no admin)
+CREATE TABLE IF NOT EXISTS kobbo_search.eval_runs
+(
+    ts       DateTime64(3, 'UTC'),
+    version  String,
+    trigger  LowCardinality(String),
+    queries  UInt32,
+    ndcg     Float32,
+    coverage Float32,
+    min_sim  Float32
+)
+ENGINE = MergeTree
+ORDER BY ts;

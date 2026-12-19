@@ -16,6 +16,7 @@ const ActivityPage = lazy(() => import("@/pages/activity"))
 const HostsPage = lazy(() => import("@/pages/hosts"))
 const SearchesPage = lazy(() => import("@/pages/searches"))
 const DebugPage = lazy(() => import("@/pages/debug"))
+const EvalPage = lazy(() => import("@/pages/eval"))
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -61,6 +62,7 @@ function App() {
         <Route path="hosts" element={<HostsPage />} />
         <Route path="buscas" element={<SearchesPage />} />
         <Route path="depurar" element={<DebugPage />} />
+        <Route path="avaliacao" element={<EvalPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

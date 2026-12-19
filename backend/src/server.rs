@@ -91,6 +91,7 @@ pub async fn serve(
         monitor: crate::monitor::Monitor::from_env(),
     };
     state.monitor.spawn(state.clone());
+    crate::eval::spawn_after_deploy(state.ch.clone(), state.search.clone());
     let app = Router::new()
         .route("/", get(root))
         .route("/api/search", get(api_search))

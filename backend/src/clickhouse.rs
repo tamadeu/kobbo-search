@@ -174,6 +174,31 @@ impl ClickHouse {
             .collect())
     }
 
+    /// Executa um comando sem resposta tabular (INSERT ... FORMAT JSONEachRow, etc.).
+    pub async fn exec(&self, sql: impl Into<String>) -> anyhow::Result<()> {
+        let Some((http, cfg, url)) = &self.reader else {
+            anyhow::bail!("ClickHouse não configurado")
+        };
+        let resp = http
+            .post(url)
+            .header("X-ClickHouse-User", &cfg.clickhouse_user)
+            .header("X-ClickHouse-Key", &cfg.clickhouse_password)
+            .body(sql.into())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("ClickHouse: {}", error_chain(&e)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "ClickHouse {status}: {}",
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        Ok(())
+    }
+
     pub fn send(&self, row: Row) {
         if let Some(tx) = &self.tx {
             // Descarta se a fila estiver cheia: log nunca pode travar o crawler.
@@ -305,9 +330,16 @@ mod tests {
     #[test]
     fn schema_has_all_tables() {
         let s = super::schema_statements("meu_db");
-        assert_eq!(s.len(), 5, "{s:#?}");
+        assert_eq!(s.len(), 7, "{s:#?}");
         assert!(s[0].contains("CREATE DATABASE IF NOT EXISTS meu_db"));
-        for t in ["crawl_log", "links", "search_log", "click_log"] {
+        for t in [
+            "crawl_log",
+            "links",
+            "search_log",
+            "click_log",
+            "eval_judgments",
+            "eval_runs",
+        ] {
             assert!(s.iter().any(|x| x.contains(&format!("meu_db.{t}"))), "{t}");
         }
         assert!(!s.iter().any(|x| x.contains("kobbo_search")));

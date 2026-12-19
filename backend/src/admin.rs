@@ -131,6 +131,11 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/api/action", post(action))
         .route("/admin/api/search", get(search_debug))
         .route("/admin/api/searches", get(searches))
+        .route("/admin/api/eval", get(eval_overview))
+        .route("/admin/api/eval/query", get(eval_query))
+        .route("/admin/api/eval/judge", post(eval_judge))
+        .route("/admin/api/eval/run", post(eval_run))
+        .route("/admin/api/eval/min_sim", post(eval_min_sim))
         .route("/admin", get(spa_index))
         .route("/admin/", get(spa_index))
         .route("/admin/{*path}", get(spa_file))
@@ -519,6 +524,243 @@ async fn search_debug(
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+// ---------------- avaliação ----------------
+
+/// f32 para JSON sem a cauda binária (0.8 em vez de 0.800000011920929).
+fn round3(v: f32) -> f64 {
+    (v as f64 * 1000.0).round() / 1000.0
+}
+
+/// Resumo da avaliação: nota, histórico, calibração e fila de buscas para avaliar.
+async fn eval_overview(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    require!(st, headers);
+    if !st.ch.enabled() {
+        return no_store(json!({ "enabled": false }));
+    }
+    let db = st.ch.database();
+    let ch = &st.ch;
+    let (judgments, runs, queue, zero) = tokio::join!(
+        crate::eval::load_judgments(ch),
+        ch.query_tsv(format!(
+            "SELECT ts, version, trigger, queries, ndcg, coverage, min_sim FROM {db}.eval_runs \
+             ORDER BY ts DESC LIMIT 30"
+        )),
+        // buscas reais mais feitas (30 dias) que ainda têm poucas notas
+        ch.query_tsv(format!(
+            "SELECT any(query), count() c FROM {db}.search_log \
+             WHERE ts > now() - INTERVAL 30 DAY AND page = 1 AND results > 0 \
+             AND norm NOT IN (SELECT norm FROM {db}.eval_judgments GROUP BY norm HAVING uniqExact(url) >= 5) \
+             GROUP BY norm ORDER BY c DESC LIMIT 40"
+        )),
+        ch.query_tsv(format!(
+            "SELECT count(), countIf(results = 0) FROM {db}.search_log \
+             WHERE ts > now() - INTERVAL 7 DAY AND page = 1"
+        )),
+    );
+    let judgments = match judgments {
+        Ok(j) => j,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    };
+    let queries = judgments
+        .iter()
+        .map(|j| j.norm.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let runs: Vec<_> = runs
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.len() >= 7)
+        .map(|r| {
+            json!({
+                "ts": r[0], "version": r[1], "trigger": r[2],
+                "queries": r[3].parse::<u64>().unwrap_or(0),
+                "ndcg": r[4].parse::<f64>().ok(),
+                "coverage": r[5].parse::<f64>().ok(),
+                "min_sim": r[6].parse::<f64>().ok().filter(|v| *v >= 0.0),
+            })
+        })
+        .collect();
+    let queue: Vec<_> = queue
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.len() >= 2)
+        .map(|r| json!({ "query": r[0], "count": r[1].parse::<u64>().unwrap_or(0) }))
+        .collect();
+    let zero = zero.ok().and_then(|r| r.into_iter().next()).and_then(|r| {
+        let total: f64 = r.first()?.parse().ok()?;
+        let z: f64 = r.get(1)?.parse().ok()?;
+        (total > 0.0).then(|| json!({ "searches": total, "rate": z / total }))
+    });
+    no_store(json!({
+        "enabled": true,
+        "min_sim": st.search.semantic_min_sim().map(round3),
+        "can_set_min_sim": st.crawler.is_some() && st.search.semantic_min_sim().is_some(),
+        "judgments": judgments.len(),
+        "queries": queries,
+        "calibration": crate::eval::calibrate(&judgments),
+        "runs": runs,
+        "last": crate::eval::last_run(),
+        "queue": queue,
+        "zero": zero,
+    }))
+}
+
+/// Resultados de uma busca para dar notas: os 10 de hoje e, depois, resultados só da
+/// semântica um pouco abaixo do corte (é com eles que se calibra o corte).
+async fn eval_query(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQ>,
+) -> Response {
+    require!(st, headers);
+    let query = q.q.trim().chars().take(300).collect::<String>();
+    if query.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "busca vazia");
+    }
+    let norm = crate::signals::norm_query(&query);
+    let svc = st.search.clone();
+    let q2 = query.clone();
+    let min_sim = svc.semantic_min_sim();
+    let floor = min_sim.map(|m| (m - 0.12).max(0.5));
+    let res = tokio::task::spawn_blocking(move || {
+        let top = svc.search(&q2, 0, 10)?;
+        let extra = match floor {
+            Some(f) => svc.search_with(&q2, 0, 30, Some(f))?.hits,
+            None => vec![],
+        };
+        anyhow::Ok((top, extra))
+    })
+    .await;
+    let (top, extra) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    // notas já dadas para esta busca
+    let grades: std::collections::HashMap<String, i8> = if st.ch.enabled() {
+        crate::eval::load_judgments(&st.ch)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|j| j.norm == norm)
+            .map(|j| (j.url, j.grade))
+            .collect()
+    } else {
+        Default::default()
+    };
+    let shown: std::collections::HashSet<String> = top.hits.iter().map(|h| h.url.clone()).collect();
+    let item = |h: &crate::index::Hit, below: bool| {
+        json!({
+            "url": h.url, "host": h.host, "title": h.title, "snippet": h.snippet,
+            "bm25": h.bm25, "semantic": h.semantic.map(round3),
+            "sem_only": h.bm25.is_none() && h.semantic.is_some(),
+            "below": below,
+            "grade": grades.get(&h.url),
+        })
+    };
+    let mut hits: Vec<_> = top.hits.iter().map(|h| item(h, false)).collect();
+    let below: Vec<_> = extra
+        .iter()
+        .filter(|h| {
+            !shown.contains(&h.url)
+                && h.bm25.is_none()
+                && h.semantic.zip(min_sim).is_some_and(|(s, m)| s < m)
+        })
+        .take(6)
+        .map(|h| item(h, true))
+        .collect();
+    hits.extend(below);
+    no_store(json!({
+        "query": query,
+        "corrected_from": top.corrected_from,
+        "min_sim": min_sim.map(round3),
+        "floor": floor.map(round3),
+        "hits": hits,
+    }))
+}
+
+#[derive(Deserialize)]
+struct JudgeBody {
+    q: String,
+    url: String,
+    /// 0 ruim, 1 parcial, 2 boa, -1 apaga
+    grade: i8,
+    #[serde(default)]
+    sim: Option<f32>,
+    #[serde(default)]
+    sem_only: bool,
+}
+
+async fn eval_judge(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<JudgeBody>,
+) -> Response {
+    require!(st, headers);
+    if !st.ch.enabled() {
+        return err(StatusCode::BAD_REQUEST, "a avaliação precisa do ClickHouse");
+    }
+    if !(-1..=2).contains(&b.grade) || b.url.is_empty() || b.q.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "nota inválida");
+    }
+    match crate::eval::save_judgment(&st.ch, b.q.trim(), &b.url, b.grade, b.sim, b.sem_only).await {
+        Ok(()) => no_store(json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+async fn eval_run(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    require!(st, headers);
+    if !st.ch.enabled() {
+        return err(StatusCode::BAD_REQUEST, "a avaliação precisa do ClickHouse");
+    }
+    match crate::eval::run(&st.ch, st.search.clone(), "admin").await {
+        Ok(r) => no_store(serde_json::to_value(r).unwrap_or_default()),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct MinSimBody {
+    value: f32,
+}
+
+/// Muda o corte da semântica na hora e grava em settings.json (vale após reiniciar).
+async fn eval_min_sim(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<MinSimBody>,
+) -> Response {
+    require!(st, headers);
+    let (Some(c), Some(sem)) = (st.crawler.as_ref(), st.search.semantic.get()) else {
+        return err(StatusCode::CONFLICT, "busca semântica não está carregada");
+    };
+    if !(0.5..=0.99).contains(&b.value) {
+        return err(StatusCode::BAD_REQUEST, "use um valor entre 0,50 e 0,99");
+    }
+    let v = (b.value * 100.0).round() / 100.0;
+    let dir = c.data_dir().to_path_buf();
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut s = crate::settings::load(&dir);
+        s.semantic_min_sim = Some(v);
+        crate::settings::save(&dir, &s)
+    })
+    .await;
+    if let Ok(Err(e)) | Err(e) = saved.map_err(anyhow::Error::from) {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("gravando settings.json: {e:#}"),
+        );
+    }
+    sem.set_min_sim(v);
+    info!(min_sim = v, "corte da busca semântica alterado no admin");
+    no_store(json!({
+        "ok": true,
+        "message": format!("Corte da semântica agora é {}.", format!("{v:.2}").replace('.', ",")),
+        "min_sim": round3(v),
+    }))
 }
 
 #[derive(Deserialize)]

@@ -236,19 +236,17 @@ impl Crawler {
                 return;
             }
             set_status("carregando modelo");
+            // o valor salvo pelo admin (settings.json) vale mais que a variável
+            let saved = crate::settings::load(&self.cfg.storage.data_dir).semantic_min_sim;
             let (vec_dir, max_tokens, min_sim) = (
                 self.cfg.storage.vectors_path(),
                 sc.embed_max_tokens,
-                sc.semantic_min_sim,
+                saved.unwrap_or(sc.semantic_min_sim),
             );
             let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<Semantic> {
                 let embedder = embed::Embedder::load(&dir, max_tokens)?;
                 let vectors = VectorIndex::open(&vec_dir, embedder.dims)?;
-                Ok(Semantic {
-                    embedder,
-                    vectors,
-                    min_sim,
-                })
+                Ok(Semantic::new(embedder, vectors, min_sim))
             })
             .await;
             let sem = match loaded {
@@ -412,6 +410,10 @@ impl Crawler {
     }
 
     // ---------- controles usados pela área admin ----------
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.cfg.storage.data_dir
+    }
 
     pub fn stats(&self, index_docs: u64) -> CrawlerStats {
         let pages = self.pages.load(Ordering::Relaxed);
@@ -1284,7 +1286,7 @@ impl crate::backup::Snapshot for Crawler {
             sem.vectors.save_copy(&dir.join("vectors"))?;
         }
         self.vocab.save();
-        for f in ["vocab.tsv", "hostrank.tsv"] {
+        for f in ["vocab.tsv", "hostrank.tsv", crate::settings::FILE] {
             let p = storage.data_dir.join(f);
             if p.exists() {
                 std::fs::copy(&p, dir.join(f))?;
