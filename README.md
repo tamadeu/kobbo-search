@@ -197,6 +197,31 @@ kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a bus
 
 `ENTITIES_REFRESH_DAYS=30` reimporta sozinho a cada 30 dias.
 
+## Métricas e alertas
+
+**Alertas embutidos**, sem Prometheus: a cada minuto o backend confere o serviço e avisa pelo
+webhook em `ALERT_WEBHOOK_URL` quando um problema começa, quando continua (a cada
+`ALERT_REPEAT_HOURS`) e quando resolve. Os ativos aparecem também no topo do painel do admin.
+
+| Alerta | Quando |
+|---|---|
+| Crawler parado | sem buscar páginas há `ALERT_STALL_MINUTES` (15), sem estar pausado e com fila |
+| Disco quase cheio | disco do `DATA_DIR` acima de `ALERT_DISK_PERCENT` (80%) |
+| ClickHouse fora do ar | `SELECT 1` sem resposta |
+| Backup falhou | o último backup terminou com erro |
+| Busca lenta | p95 de `/api/search` acima de `ALERT_SEARCH_P95_MS` (2 s) em 5 min, com 20+ buscas |
+
+Fora o do crawler, cada alerta só dispara depois de duas checagens seguidas. O formato da
+mensagem segue o serviço: Discord, Slack, Telegram
+(`https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>`), ntfy (`https://ntfy.sh/<tópico>`)
+ou JSON `{"text": ...}` genérico. Teste em Painel → Ações → **Enviar alerta de teste**.
+
+**`GET /metrics`** no formato Prometheus: documentos no índice, disco, ClickHouse, páginas,
+erros, fila, vetores, WARC pendente, último backup, requisições por status, recusas do limite
+de uso e o histograma de tempo da busca (`kobbo_search_duration_seconds`). O Traefik só
+publica `/api` e `/admin`, então `/metrics` fica na rede interna (`http://<backend>:8080/metrics`);
+com `METRICS_TOKEN`, exige `Authorization: Bearer <token>`.
+
 ## Backup
 
 Com o S3 (RustFS) configurado, o crawler faz backup do `/data` a cada `BACKUP_EVERY_HOURS`

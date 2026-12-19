@@ -64,6 +64,7 @@ pub struct AppState {
     pub ch: ClickHouse,
     pub answer: Option<Arc<AnswerService>>,
     pub entities: Arc<crate::entities::Entities>,
+    pub monitor: Arc<crate::monitor::Monitor>,
 }
 
 impl FromRef<AppState> for Arc<SearchService> {
@@ -87,7 +88,9 @@ pub async fn serve(
         ch,
         answer,
         entities,
+        monitor: crate::monitor::Monitor::from_env(),
     };
+    state.monitor.spawn(state.clone());
     let app = Router::new()
         .route("/", get(root))
         .route("/api/search", get(api_search))
@@ -98,6 +101,7 @@ pub async fn serve(
         .route("/api/entity/image/{id}", get(entity_image))
         .route("/api/home", get(api_home))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/static/{*path}", get(static_file))
         .route("/favicon.ico", get(favicon))
         .merge(crate::admin::routes())
@@ -364,12 +368,43 @@ async fn entity_image(
     }
 }
 
+/// Métricas no formato Prometheus. O Traefik só publica /api e /admin, então isto fica
+/// na rede interna; com METRICS_TOKEN exige `Authorization: Bearer`.
+async fn metrics(State(st): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    if let Some(tok) = st.monitor.metrics_token() {
+        let ok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|v| v.trim() == tok);
+        if !ok {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let st2 = st.clone();
+    let body = tokio::task::spawn_blocking(move || st2.monitor.render(&st2))
+        .await
+        .unwrap_or_default();
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// Registra requisições que demoraram mais de 2 s (só o caminho, sem a busca em si).
 async fn log_slow_requests(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let start = std::time::Instant::now();
     let path = req.uri().path().to_owned();
     let res = next.run(req).await;
     let took = start.elapsed();
+    crate::monitor::METRICS.record(&path, res.status().as_u16(), took);
     if took > std::time::Duration::from_secs(2) {
         tracing::warn!(caminho = %path, ms = took.as_millis() as u64, "requisição lenta");
     }

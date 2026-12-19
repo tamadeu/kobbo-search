@@ -84,6 +84,10 @@ export type Stats = {
     error: string | null
     refresh_days: number
   }
+  alerts?: {
+    webhook: boolean
+    active: { kind: string; title: string; detail: string; since: string }[]
+  }
   frontier_total?: number
   frontier_ready?: number
   frontier_age_secs?: number

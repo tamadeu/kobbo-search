@@ -301,6 +301,7 @@ fn stats_json(st: &AppState) -> serde_json::Value {
             }
             v["mode"] = "crawl".into();
             v["entities"] = serde_json::to_value(st.entities.status()).unwrap_or_default();
+            v["alerts"] = serde_json::to_value(st.monitor.view()).unwrap_or_default();
             v
         }
         None => json!({
@@ -308,6 +309,7 @@ fn stats_json(st: &AppState) -> serde_json::Value {
             "index_docs": docs,
             "version": env!("CARGO_PKG_VERSION"),
             "entities": st.entities.status(),
+            "alerts": st.monitor.view(),
         }),
     }
 }
@@ -376,6 +378,23 @@ async fn action(
     Json(b): Json<ActionBody>,
 ) -> Response {
     require!(st, headers);
+    if b.op == "alert_test" {
+        return if st.monitor.view().webhook {
+            if st.monitor.send_test().await {
+                no_store(json!({ "ok": true, "message": "Alerta de teste enviado." }))
+            } else {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    "O webhook não aceitou a mensagem. Confira ALERT_WEBHOOK_URL (detalhes no log).",
+                )
+            }
+        } else {
+            err(
+                StatusCode::BAD_REQUEST,
+                "Defina ALERT_WEBHOOK_URL para receber alertas.",
+            )
+        };
+    }
     if b.op == "entities_import" {
         // vale também no modo serve: não depende do crawler
         let src = Some(b.text.trim().to_owned()).filter(|t| !t.is_empty());

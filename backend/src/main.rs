@@ -7,6 +7,7 @@ mod crawler;
 mod embed;
 mod entities;
 mod index;
+mod monitor;
 mod parse;
 mod query;
 mod rank;

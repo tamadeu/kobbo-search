@@ -5,6 +5,7 @@ import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YA
 import { toast } from "sonner"
 import {
   AlertTriangle,
+  BellRing,
   BookA,
   Brain,
   Clock,
@@ -94,6 +95,7 @@ function ServeDashboard({ s }: { s?: Stats }) {
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard title="No índice" value={fmt(s?.index_docs)} hint="documentos" icon={Database} loading={!s} />
       </div>
+      <AlertsBanner s={s} onTest={() => action.mutate({ op: "alert_test" })} busy={action.isPending} />
       <div className="mt-4 max-w-xl">
         <EntitiesCard s={s} onRun={() => action.mutate({ op: "entities_import" })} busy={action.isPending} />
       </div>
@@ -150,6 +152,9 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
             <DropdownMenuItem disabled={!s?.backup_enabled || s?.backup?.running} onSelect={() => run("backup")}>
               <HardDriveUpload /> Fazer backup agora
             </DropdownMenuItem>
+            <DropdownMenuItem disabled={!s?.alerts?.webhook} onSelect={() => run("alert_test")}>
+              <BellRing /> Enviar alerta de teste
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
         {s?.paused ? (
@@ -162,6 +167,8 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
           </Button>
         )}
       </PageHeader>
+
+      <AlertsBanner s={s} />
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         <StatCard title="No índice" value={fmt(s?.index_docs)} hint="documentos" icon={Database} loading={loading} />
@@ -394,6 +401,59 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         </Card>
       </div>
     </>
+  )
+}
+
+/** Alertas ativos (o monitor confere a cada minuto) e aviso quando não há webhook. */
+function AlertsBanner({ s, onTest, busy }: { s?: Stats; onTest?: () => void; busy?: boolean }) {
+  const a = s?.alerts
+  if (!a) return null
+  if (a.active.length === 0) {
+    if (a.webhook && !onTest) return null
+    return (
+      <p className="text-muted-foreground mb-4 flex flex-wrap items-center gap-2 text-sm">
+        <BellRing className="size-4" />
+        {a.webhook ? (
+          <>
+            Nenhum alerta ativo.
+            <Button variant="link" className="h-auto p-0" onClick={onTest} disabled={busy}>
+              Enviar alerta de teste
+            </Button>
+          </>
+        ) : (
+          <>
+            Alertas só no log. Defina <code>ALERT_WEBHOOK_URL</code> para receber avisos no Discord, Slack,
+            Telegram ou ntfy.
+          </>
+        )}
+      </p>
+    )
+  }
+  return (
+    <div role="alert" className="border-destructive/40 bg-destructive/5 mb-4 rounded-xl border p-4">
+      <div className="text-destructive flex items-center gap-2 text-sm font-medium">
+        <AlertTriangle className="size-4" />
+        {a.active.length === 1 ? "1 alerta ativo" : `${a.active.length} alertas ativos`}
+      </div>
+      <ul className="mt-2 space-y-1.5 text-sm">
+        {a.active.map((x) => (
+          <li key={x.kind}>
+            <span className="font-medium">{x.title}</span>
+            <span className="text-muted-foreground">
+              {" "}
+              · desde{" "}
+              {new Date(x.since).toLocaleString("pt-BR", {
+                day: "2-digit",
+                month: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+              })}{" "}
+              · {x.detail}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }
 
