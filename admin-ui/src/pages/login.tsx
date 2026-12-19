@@ -34,9 +34,7 @@ export default function LoginPage() {
         <ThemeToggle />
       </div>
       <div className="flex items-center gap-2 text-lg font-semibold">
-        <div className="bg-primary text-primary-foreground flex size-8 items-center justify-center rounded-lg font-extrabold">
-          k
-        </div>
+        <img src="/static/brand/favicon.svg" alt="" className="size-8 rounded-lg" />
         Kobbo Search
       </div>
       <Card className="w-full max-w-sm">

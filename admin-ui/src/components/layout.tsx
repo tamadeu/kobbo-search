@@ -60,9 +60,7 @@ const TITLES: Record<string, string> = {
 
 function Logo() {
   return (
-    <div className="bg-primary text-primary-foreground flex aspect-square size-8 items-center justify-center rounded-lg text-base font-extrabold">
-      k
-    </div>
+    <img src="/static/brand/favicon.svg" alt="" className="aspect-square size-8 rounded-lg" />
   )
 }
 

@@ -96,6 +96,7 @@ pub async fn serve(
         .route("/img/e/{id}", get(entity_image))
         .route("/healthz", get(healthz))
         .route("/static/{*path}", get(static_file))
+        .route("/favicon.ico", get(favicon))
         .merge(crate::admin::routes())
         .with_state(state);
     let app = app.layer(axum::middleware::from_fn(log_slow_requests));
@@ -349,6 +350,31 @@ async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> 
     }
 }
 
+/// Símbolo (dois anéis) e nome em curvas, herdando a cor do texto; o anel azul usa --accent.
+const LOGO_MARK: &str = include_str!("../static/brand/mark-inline.svg");
+const LOGO_WORD: &str = include_str!("../static/brand/word-inline.svg");
+
+fn logo_html(extra: &str) -> String {
+    format!(
+        r#"<a href="/" class="logo {extra}" aria-label="Kobbo Search, início">{LOGO_MARK}{LOGO_WORD}<span class="logo-sub" aria-hidden="true">search</span></a>"#
+    )
+}
+
+/// Ícone da aba (navegadores antigos pedem /favicon.ico; mandamos o PNG de 32 px).
+async fn favicon() -> Response {
+    match Static::get("brand/icon-32.png") {
+        Some(f) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+            ],
+            f.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 /// O que a página precisa saber além dos resultados.
 struct Ctx {
     /// resposta com IA disponível (mostra o modo "Perguntar")
@@ -443,7 +469,7 @@ fn home(docs: u64, top: &[String]) -> String {
     };
     format!(
         r##"<header class="topbar">
-  <a href="/" class="logo">kobbo<span>search</span></a>
+  {logo}
   <a class="icon-btn" href="#recentes" aria-label="Buscas recentes">{ICON_HISTORY}</a>
 </header>
 <section class="hello">
@@ -458,7 +484,8 @@ fn home(docs: u64, top: &[String]) -> String {
 </section>
 {explore}
 <p class="hint foot">{} páginas no índice</p>"##,
-        fmt_int(docs)
+        fmt_int(docs),
+        logo = logo_html("")
     )
 }
 
@@ -900,7 +927,7 @@ fn sidebar(q: &str, ctx: &Ctx) -> String {
     };
     format!(
         r#"<aside class="side" aria-label="Navegação">
-  <a href="/" class="logo side-logo">kobbo<span>search</span></a>
+  {logo}
   <a href="/{new_q}" class="side-new"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Nova busca</a>
   {modes}
   <div class="side-recent">
@@ -910,6 +937,7 @@ fn sidebar(q: &str, ctx: &Ctx) -> String {
   </div>
 </aside>"#,
         new_q = if ctx.ask { "?ia=1" } else { "" },
+        logo = logo_html("side-logo"),
     )
 }
 
@@ -923,12 +951,13 @@ fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
             format!(
                 r#"<header class="rhead">
   <a href="/" class="icon-btn plain" aria-label="Início"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></a>
-  <h1><a href="/" class="logo sm">kobbo<span>search</span></a><span class="rq">{}</span></h1>
+  <h1>{logo}<span class="rq">{}</span></h1>
   <button type="button" class="icon-btn" id="share" aria-label="Compartilhar busca" hidden><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
 </header>
 {dock}
 {body}"#,
-                html_escape(q)
+                html_escape(q),
+                logo = logo_html("sm"),
             ),
         )
     };
@@ -945,6 +974,9 @@ fn layout(q: &str, body: &str, ctx: &Ctx) -> String {
 <meta name="theme-color" content="#0E1014" media="(prefers-color-scheme: dark)">
 <title>{title}</title>
 <link rel="preload" href="/static/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="icon" href="/static/brand/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="/static/brand/icon-180.png">
 <style>{css}</style></head>
 <body class="{page_cls}" data-q="{dq}">
 <div class="app">
@@ -1002,7 +1034,10 @@ button{font:inherit;color:inherit}
 .side,.only-d,.lead,.tool-hint,.kbd{display:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .wrap{max-width:680px;margin:0 auto;padding:0 16px 172px}
-.logo{font-family:"Space Grotesk",Inter,sans-serif;font-weight:700;font-size:20px;letter-spacing:-.03em}.logo span{color:var(--accent);font-weight:500;margin-left:1px}
+.logo{display:inline-flex;align-items:center;gap:8px;color:var(--fg);line-height:1}
+.kmark{width:30px;height:30px;flex:none}.ka{stroke:var(--accent)}
+.kword{height:18px;width:auto;flex:none}
+.logo-sub{font-family:"Space Grotesk",Inter,sans-serif;font-weight:500;font-size:18px;letter-spacing:-.02em;color:var(--muted);margin-left:1px}
 .icon-btn{width:44px;height:44px;flex:none;border-radius:22px;border:1px solid var(--line);background:var(--card);display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer}
 .icon-btn.plain{border:0;background:transparent}
 .icon-btn[hidden]{display:none}
@@ -1086,7 +1121,7 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .sug{top:calc(100% + 10px);bottom:auto}
   .home .hello{padding-top:12vh}
   .hello h1{font-size:44px}
-  .rhead .logo.sm{display:inline;margin-right:14px}
+  .rhead .logo.sm{display:inline-flex;margin-right:14px}
   .rhead .rq{display:none}
   .rhead{padding-top:20px}
 }
