@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="kobbo_blue">#3B5BFD</color>
+    <color name="kobbo_ink">#12151C</color>
+    <color name="kobbo_surface">#F3F4F7</color>
+    <color name="widget_bg">#FFFFFF</color>
+    <color name="widget_fg">#12151C</color>
+    <color name="widget_hint">#6B7280</color>
+    <color name="ring_ink">#12151C</color>
+    <color name="ring_blue">#3B5BFD</color>
+</resources>

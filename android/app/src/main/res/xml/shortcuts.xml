@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@drawable/ic_mark"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="br.com.kobbo.search.action.SEARCH"
+            android:targetPackage="br.com.kobbo.search"
+            android:targetClass="br.com.kobbo.search.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="ask"
+        android:enabled="true"
+        android:icon="@drawable/ic_mark"
+        android:shortcutShortLabel="@string/shortcut_ask_short"
+        android:shortcutLongLabel="@string/shortcut_ask_long">
+        <intent
+            android:action="br.com.kobbo.search.action.ASK"
+            android:targetPackage="br.com.kobbo.search"
+            android:targetClass="br.com.kobbo.search.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="voice"
+        android:enabled="true"
+        android:icon="@drawable/ic_mic"
+        android:shortcutShortLabel="@string/shortcut_voice_short"
+        android:shortcutLongLabel="@string/shortcut_voice_long">
+        <intent
+            android:action="br.com.kobbo.search.action.VOICE"
+            android:targetPackage="br.com.kobbo.search"
+            android:targetClass="br.com.kobbo.search.MainActivity" />
+    </shortcut>
+</shortcuts>

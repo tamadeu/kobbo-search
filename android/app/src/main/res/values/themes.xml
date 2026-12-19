@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- o visual vem do Compose; aqui só a janela antes do primeiro quadro -->
+    <style name="Theme.Kobbo" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/kobbo_surface</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

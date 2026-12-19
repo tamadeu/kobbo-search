@@ -1,0 +1,104 @@
+# App Android (pasta android/): compila o APK em todo push/PR que mexe no app.
+# Na main sai um APK como artefato do run; numa tag android-v* sai também uma release.
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", "!android/**.md", ".github/workflows/android.yml"]
+    tags: ["android-v*"]
+  pull_request:
+    paths: ["android/**", "!android/**.md", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  apk:
+    name: APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: android
+    env:
+      KOBBO_VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Versão
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
+            echo "KOBBO_VERSION_NAME=${GITHUB_REF#refs/tags/android-v}" >> "$GITHUB_ENV"
+          else
+            echo "KOBBO_VERSION_NAME=1.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Chave de assinatura
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/kobbo.jks"
+            echo "KOBBO_KEYSTORE=$RUNNER_TEMP/kobbo.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Sem ANDROID_KEYSTORE_BASE64: o APK sai assinado com a chave de debug do runner (atualizar exige desinstalar)."
+          fi
+
+      - name: Compilar
+        env:
+          KOBBO_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KOBBO_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KOBBO_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace assembleRelease 2>&1 | tee build.log
+        # os erros viram anotações do run (legíveis pela API, sem baixar o log)
+
+      - name: Erros como anotações
+        if: failure()
+        run: |
+          grep -E '^e: |^ERROR|error:|What went wrong|^> ' build.log | head -40 | while IFS= read -r l; do
+            echo "::error::${l//%/%25}"
+          done || true
+
+      - name: Log do build
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: android/build.log
+
+      - name: Nomear APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/kobbo-search-${KOBBO_VERSION_NAME}.apk"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kobbo-search-apk
+          path: android/out/*.apk
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/*.apk \
+            --title "Kobbo Search para Android ${KOBBO_VERSION_NAME}" \
+            --notes "APK assinado do app Kobbo Search. Instale no Android 8 ou mais novo."

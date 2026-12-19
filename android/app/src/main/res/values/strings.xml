@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kobbo Search</string>
+    <string name="share_label">Pesquisar no Kobbo</string>
+    <string name="process_text_label">Pesquisar no Kobbo</string>
+    <string name="widget_label">Busca Kobbo</string>
+    <string name="widget_description">Barra de busca do Kobbo na tela inicial</string>
+    <string name="widget_hint">Pesquisar no Kobbo</string>
+    <string name="widget_voice">Buscar por voz</string>
+    <string name="shortcut_search_short">Buscar</string>
+    <string name="shortcut_search_long">Nova busca</string>
+    <string name="shortcut_ask_short">Perguntar</string>
+    <string name="shortcut_ask_long">Perguntar à IA</string>
+    <string name="shortcut_voice_short">Voz</string>
+    <string name="shortcut_voice_long">Buscar por voz</string>
+</resources>
