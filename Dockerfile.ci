@@ -1,0 +1,21 @@
+# Imagem do CI: só empacota o binário já compilado no GitHub Actions (com cache do Rust),
+# então trocar uma imagem ou um texto não recompila RocksDB, Tantivy e Candle.
+# Para compilar tudo dentro do Docker (sem o CI), use o Dockerfile.
+#
+# trixie (glibc 2.41): o binário vem do ubuntu-24.04 do GitHub, que exige glibc 2.39.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini gosu libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m kobbo && mkdir -p /data && chown kobbo /data \
+    && gosu nobody true
+COPY kobbo-search /usr/local/bin/kobbo-search
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/kobbo-search /usr/local/bin/docker-entrypoint.sh \
+    && kobbo-search --version >/dev/null
+ENV DATA_DIR=/data RUST_LOG=info
+VOLUME ["/data"]
+EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=3 \
+    CMD ["kobbo-search", "healthcheck"]
+ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
+CMD ["crawl"]

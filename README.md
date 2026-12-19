@@ -199,10 +199,13 @@ Restaurar:
 
 ## CI e deploy por imagem
 
-`.github/workflows/ci.yml` roda formatação, build do admin e `cargo test` em todo push e PR.
-Na `main`, constrói a imagem com cache e publica em `ghcr.io/tamadeu/kobbo-search:latest`
-(e `:<sha>`), depois chama o webhook do Dokploy. O servidor só puxa a imagem: o deploy cai de
-~15 min de compilação para o tempo do pull.
+`.github/workflows/ci.yml` roda formatação, build do admin e `cargo test --release` em todo push e
+PR (mudanças só em `.md` e `.env.example` não disparam). Na `main`, compila o binário ali mesmo,
+com o cache do Rust (as dependências compiladas ficam guardadas entre execuções), e monta a imagem
+com `Dockerfile.ci`, que só copia o binário pronto para um Debian trixie. Depois publica em
+`ghcr.io/tamadeu/kobbo-search:latest` (e `:<sha>`) e chama o webhook do Dokploy. Trocar uma imagem
+ou um texto leva poucos minutos; só mudanças em `Cargo.toml`/`Cargo.lock` recompilam as
+dependências. O `Dockerfile` completo (compila tudo dentro do Docker) continua para builds sem o CI.
 
 Para ligar no Dokploy (uma vez):
 
