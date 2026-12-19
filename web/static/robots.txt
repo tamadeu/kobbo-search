@@ -1,0 +1,7 @@
+# Páginas de resultados não devem ir para o índice de outros buscadores
+User-agent: *
+Disallow: /?
+Disallow: /api/
+Disallow: /admin
+Allow: /$
+Allow: /bot

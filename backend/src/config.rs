@@ -147,7 +147,7 @@ pub struct EntitiesConfig {
         long = "entities-user-agent",
         id = "entities_user_agent",
         env = "ENTITIES_USER_AGENT",
-        default_value = "KobboSearch/0.1 (+https://kobbo.com.br/bot)"
+        default_value = "KobboSearch/0.1 (+https://search.kobbo.com.br/bot)"
     )]
     pub user_agent: String,
 }
@@ -196,7 +196,7 @@ pub struct CrawlConfig {
     #[arg(
         long,
         env = "USER_AGENT",
-        default_value = "KobboBot/0.1 (+https://kobbo.com.br/bot)"
+        default_value = "KobboBot/0.1 (+https://search.kobbo.com.br/bot)"
     )]
     pub user_agent: String,
 

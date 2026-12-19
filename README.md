@@ -316,6 +316,11 @@ O container trata `SIGTERM`: termina as requisições em andamento, fecha e envi
 
 ## Comportamento do crawler
 
+O User-Agent aponta para **search.kobbo.com.br/bot**, página do `web/` que explica a donos de
+site o que o KobboBot faz e como bloqueá-lo. Defina `BOT_CONTACT_EMAIL` no app web para mostrar
+um contato. O `web/` também serve um `robots.txt` que tira as páginas de resultados do índice
+de outros buscadores.
+
 - **Robots.txt** (RFC 9309): 2xx aplica as regras, 4xx libera tudo, 5xx/erro bloqueia por 1h. Respeita `Crawl-delay` (máx. 60s).
 - **Politeness**: cada host tem uma agenda. Uma URL que ainda não pode ser buscada recebe um horário reservado e volta para a fronteira, sem consumir worker.
 - **429/503**: respeita `Retry-After` (padrão 60s). Erro de conexão segura o host por 30s.

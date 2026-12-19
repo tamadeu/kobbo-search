@@ -74,5 +74,5 @@
 {#if error}
 	<p class="hint foot">{error}</p>
 {:else if home}
-	<p class="hint foot">{fmtInt(home.docs)} páginas no índice</p>
+	<p class="hint foot">{fmtInt(home.docs)} páginas no índice · <a href="/bot">Sobre o robô</a></p>
 {/if}
