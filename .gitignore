@@ -1,5 +1,8 @@
-/target
-/data
+/backend/target
+/backend/data
 .env
-/admin-ui/dist
-/admin-ui/node_modules
+/backend/admin-ui/dist
+/backend/admin-ui/node_modules
+/web/node_modules
+/web/.svelte-kit
+/web/build

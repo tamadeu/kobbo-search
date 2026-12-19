@@ -14,7 +14,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info};
 
@@ -94,6 +94,8 @@ pub async fn serve(
         .route("/api/answer", get(api_answer))
         .route("/api/entity/summary", get(api_entity_summary))
         .route("/img/e/{id}", get(entity_image))
+        .route("/api/entity/image/{id}", get(entity_image))
+        .route("/api/home", get(api_home))
         .route("/healthz", get(healthz))
         .route("/static/{*path}", get(static_file))
         .route("/favicon.ico", get(favicon))
@@ -146,16 +148,63 @@ fn log_search(st: &AppState, r: &SearchResults, page: usize) {
     }));
 }
 
+/// Busca para o frontend: resultados mais tudo o que a página mostra em volta
+/// (buscas relacionadas, ficha da entidade e se o resumo com IA deve começar sozinho).
 async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Response {
     let limit = p.limit.unwrap_or(PER_PAGE).clamp(1, MAX_LIMIT);
-    let offset = (p.page() - 1) * limit;
-    match run_search(st.search.clone(), p.q.clone(), offset, limit).await {
-        Ok(r) => {
-            log_search(&st, &r, p.page());
-            ([(header::CACHE_CONTROL, "no-store")], Json(r)).into_response()
-        }
-        Err(resp) => resp,
+    let page_n = p.page();
+    let offset = (page_n - 1) * limit;
+    let r = match run_search(st.search.clone(), p.q.clone(), offset, limit).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    log_search(&st, &r, page_n);
+    let first = page_n == 1 && !r.query.is_empty();
+    let panel = if first {
+        let (ents, q2, forced) = (st.entities.clone(), p.q.clone(), p.e.clone());
+        tokio::task::spawn_blocking(move || panel_data(&ents, &q2, forced.as_deref()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let related = if first {
+        st.search.signals.suggest(&r.query, 4)
+    } else {
+        vec![]
+    };
+    let enabled = st.answer.is_some();
+    let auto = enabled
+        && first
+        && !r.hits.is_empty()
+        && (p.ia.as_deref() == Some("1") || looks_like_question(&r.query));
+    let pages = r.total.div_ceil(limit).min(MAX_PAGE);
+    let mut v = serde_json::to_value(&r).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("page".into(), page_n.into());
+        o.insert("pages".into(), pages.into());
+        o.insert("related".into(), serde_json::json!(related));
+        o.insert(
+            "entity".into(),
+            serde_json::to_value(&panel).unwrap_or_default(),
+        );
+        o.insert(
+            "answer".into(),
+            serde_json::json!({ "enabled": enabled, "auto": auto }),
+        );
     }
+    ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+/// Dados da tela inicial do frontend.
+async fn api_home(State(st): State<AppState>) -> Response {
+    let body = serde_json::json!({
+        "docs": st.search.num_docs(),
+        "top": st.search.signals.top(8),
+        "answer_enabled": st.answer.is_some(),
+    });
+    ([(header::CACHE_CONTROL, "public, max-age=60")], Json(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -688,103 +737,229 @@ fn results_html(
     h
 }
 
-/// Ficha da entidade (coluna da direita no desktop, topo no celular).
-fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -> Option<String> {
+/// Dados da ficha da entidade, usados no HTML do backend e no JSON da API (frontend).
+#[derive(Serialize)]
+pub struct Panel {
+    pub id: String,
+    pub label: String,
+    pub desc: String,
+    pub kind: &'static str,
+    /// a entidade tem imagem: o frontend carrega /api/entity/image/{id} (crédito em /api/entity/summary)
+    pub image: bool,
+    /// "contain" para bandeiras e logos (não cortar), "cover" para fotos
+    pub image_fit: &'static str,
+    pub wiki_url: String,
+    pub wikidata_url: String,
+    pub rows: Vec<PanelRow>,
+    pub website: Option<PanelLink>,
+    pub map_url: Option<String>,
+    /// outras entidades com o mesmo nome ("Também pode ser")
+    pub others: Vec<PanelRef>,
+    /// entidades do mesmo grupo ("Veja também")
+    pub related: Vec<PanelRef>,
+}
+
+#[derive(Serialize)]
+pub struct PanelRow {
+    pub label: &'static str,
+    pub parts: Vec<PanelPart>,
+    pub sep: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct PanelPart {
+    pub text: String,
+    /// id de outra entidade com ficha (vira link para a busca dela)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PanelLink {
+    pub url: String,
+    pub host: String,
+}
+
+#[derive(Serialize)]
+pub struct PanelRef {
+    pub id: String,
+    pub label: String,
+    pub desc: String,
+}
+
+fn panel_data(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -> Option<Panel> {
     use crate::entities::Val;
     let db = ents.db()?;
     let norm = crate::entities::entity_query(q)?;
     let l = db.link(&norm, forced)?;
     let e = &l.entity;
-    let qenc = url_encode(q);
-
-    let mut rows = String::new();
-    for row in crate::entities::rows(&db, e, 8) {
-        let parts: Vec<String> = row
-            .parts
-            .iter()
-            .map(|s| match &s.link {
-                Some(id) => format!(
-                    r#"<a href="/?q={}&e={}">{}</a>"#,
-                    url_encode(&s.text),
-                    html_escape(id),
-                    html_escape(&s.text)
-                ),
-                None => html_escape(&s.text),
-            })
-            .collect();
-        rows.push_str(&format!(
-            r#"<div class="kp-row"><dt>{}</dt><dd>{}</dd></div>"#,
-            row.label,
-            parts.join(row.sep)
-        ));
-    }
+    let rows = crate::entities::rows(&db, e, 8)
+        .into_iter()
+        .map(|r| PanelRow {
+            label: r.label,
+            sep: r.sep,
+            parts: r
+                .parts
+                .into_iter()
+                .map(|s| PanelPart {
+                    text: s.text,
+                    id: s.link,
+                })
+                .collect(),
+        })
+        .collect();
     let area = crate::entities::fact(e, "P2046").and_then(|v| match v.first() {
         Some(Val::Qty { n, .. }) => Some(*n),
         _ => None,
     });
-
-    let related: String = db
-        .related(e, 4)
-        .iter()
-        .map(|r| {
-            format!(
-                r#"<a class="kp-rel" href="/?q={}&e={}"><span class="kp-rel-t">{}</span>{}</a>"#,
-                url_encode(&r.label),
-                html_escape(&r.id),
-                html_escape(&r.label),
-                if r.desc.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<small>{}</small>"#, html_escape(&r.desc))
-                }
-            )
-        })
-        .collect();
-
-    let mut links = String::new();
-    if let Some(site) = &e.website {
-        let host = url::Url::parse(site)
+    let website = e.website.as_ref().map(|site| PanelLink {
+        url: site.clone(),
+        host: url::Url::parse(site)
             .ok()
             .and_then(|u| {
                 u.host_str()
                     .map(|h| h.trim_start_matches("www.").to_owned())
             })
-            .unwrap_or_default();
-        links.push_str(&format!(
-            r#"<a class="chip" href="{}" rel="noopener">Site oficial<span class="kp-host">{}</span></a>"#,
-            html_escape(site),
-            html_escape(&host)
-        ));
-    }
-    if let Some((lat, lon)) = e.coord {
+            .unwrap_or_default(),
+    });
+    let map_url = e.coord.map(|(lat, lon)| {
         let zoom = match area {
             Some(a) if a > 50_000.0 => 6,
             Some(a) if a > 1_000.0 => 9,
             Some(_) => 12,
             None => 10,
         };
-        links.push_str(&format!(
-            r##"<a class="chip" href="https://www.openstreetmap.org/?mlat={lat:.5}&amp;mlon={lon:.5}#map={zoom}/{lat:.4}/{lon:.4}" rel="noopener">Ver no mapa</a>"##
-        ));
-    }
+        format!("https://www.openstreetmap.org/?mlat={lat:.5}&mlon={lon:.5}#map={zoom}/{lat:.4}/{lon:.4}")
+    });
+    let image_fit = match &e.image {
+        Some(f)
+            if {
+                let f = f.to_ascii_lowercase();
+                f.ends_with(".svg") || f.ends_with(".png")
+            } =>
+        {
+            "contain"
+        }
+        _ => "cover",
+    };
+    Some(Panel {
+        id: e.id.clone(),
+        label: e.label.clone(),
+        desc: e.desc.clone(),
+        kind: e.kind().as_str(),
+        image: e.image.is_some(),
+        image_fit,
+        wiki_url: ents.wiki_url(&e.title),
+        wikidata_url: format!("https://www.wikidata.org/wiki/{}", e.id),
+        rows,
+        website,
+        map_url,
+        others: l
+            .others
+            .iter()
+            .map(|(id, label, desc)| PanelRef {
+                id: id.clone(),
+                label: label.clone(),
+                desc: desc.clone(),
+            })
+            .collect(),
+        related: db
+            .related(e, 4)
+            .into_iter()
+            .map(|r| PanelRef {
+                id: r.id,
+                label: r.label,
+                desc: r.desc,
+            })
+            .collect(),
+    })
+}
 
-    let others: String = l
-        .others
+/// Ficha da entidade em HTML (página servida pelo próprio backend).
+fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -> Option<String> {
+    let p = panel_data(ents, q, forced)?;
+    let qenc = url_encode(q);
+    let refs = |items: &[PanelRef],
+                q_of: &dyn Fn(&PanelRef) -> String,
+                class: &str,
+                title_class: &str|
+     -> String {
+        items
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"<a class="{class}" href="/?q={}&e={}"><span{}>{}</span>{}</a>"#,
+                    q_of(r),
+                    html_escape(&r.id),
+                    if title_class.is_empty() {
+                        String::new()
+                    } else {
+                        format!(r#" class="{title_class}""#)
+                    },
+                    html_escape(&r.label),
+                    if r.desc.is_empty() {
+                        String::new()
+                    } else {
+                        format!(r#"<small>{}</small>"#, html_escape(&r.desc))
+                    }
+                )
+            })
+            .collect()
+    };
+    let rows: String = p
+        .rows
         .iter()
-        .map(|(id, label, desc)| {
+        .map(|row| {
+            let parts: Vec<String> = row
+                .parts
+                .iter()
+                .map(|s| match &s.id {
+                    Some(id) => format!(
+                        r#"<a href="/?q={}&e={}">{}</a>"#,
+                        url_encode(&s.text),
+                        html_escape(id),
+                        html_escape(&s.text)
+                    ),
+                    None => html_escape(&s.text),
+                })
+                .collect();
             format!(
-                r#"<a class="kp-other" href="/?q={qenc}&e={}"><span>{}</span>{}</a>"#,
-                html_escape(id),
-                html_escape(label),
-                if desc.is_empty() {
-                    String::new()
-                } else {
-                    format!(r#"<small>{}</small>"#, html_escape(desc))
-                }
+                r#"<div class="kp-row"><dt>{}</dt><dd>{}</dd></div>"#,
+                row.label,
+                parts.join(row.sep)
             )
         })
         .collect();
-
+    let mut links = String::new();
+    if let Some(w) = &p.website {
+        links.push_str(&format!(
+            r#"<a class="chip" href="{}" rel="noopener">Site oficial<span class="kp-host">{}</span></a>"#,
+            html_escape(&w.url),
+            html_escape(&w.host)
+        ));
+    }
+    if let Some(m) = &p.map_url {
+        links.push_str(&format!(
+            r#"<a class="chip" href="{}" rel="noopener">Ver no mapa</a>"#,
+            html_escape(m)
+        ));
+    }
+    let others = refs(&p.others, &|_| qenc.clone(), "kp-other", "");
+    let related = refs(&p.related, &|r| url_encode(&r.label), "kp-rel", "kp-rel-t");
+    let figure = if p.image {
+        format!(
+            r#"<figure class="kp-fig{fit}" hidden><img src="/api/entity/image/{id}" alt="{label}" decoding="async"><figcaption class="kp-credit"></figcaption></figure>"#,
+            fit = if p.image_fit == "contain" {
+                " contain"
+            } else {
+                ""
+            },
+            id = html_escape(&p.id),
+            label = html_escape(&p.label),
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
         r#"<section class="card kp" aria-label="Sobre {label}">
   {figure}
@@ -795,17 +970,17 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
   {links}
   {others}
   {related}
-  <p class="kp-src">Dados: <a href="https://www.wikidata.org/wiki/{id}" rel="noopener">Wikidata</a> · texto: Wikipedia (CC BY-SA)</p>
+  <p class="kp-src">Dados: <a href="{wikidata}" rel="noopener">Wikidata</a> · texto: Wikipedia (CC BY-SA)</p>
 </section>"#,
-        figure = figure_html(e),
-        label = html_escape(&e.label),
-        desc = if e.desc.is_empty() {
+        label = html_escape(&p.label),
+        desc = if p.desc.is_empty() {
             String::new()
         } else {
-            format!(r#"<p class="kp-desc">{}</p>"#, html_escape(&e.desc))
+            format!(r#"<p class="kp-desc">{}</p>"#, html_escape(&p.desc))
         },
-        id = html_escape(&e.id),
-        wiki = html_escape(&ents.wiki_url(&e.title)),
+        id = html_escape(&p.id),
+        wiki = html_escape(&p.wiki_url),
+        wikidata = html_escape(&p.wikidata_url),
         facts = if rows.is_empty() {
             String::new()
         } else {
@@ -829,24 +1004,6 @@ fn panel_html(ents: &crate::entities::Entities, q: &str, forced: Option<&str>) -
             format!(r#"<div class="kp-others"><p class="hint">Também pode ser</p>{others}</div>"#)
         },
     ))
-}
-
-/// Imagem da ficha: escondida até carregar e o crédito chegar (sem crédito, não aparece).
-fn figure_html(e: &crate::entities::Entity) -> String {
-    let Some(file) = &e.image else {
-        return String::new();
-    };
-    let lower = file.to_ascii_lowercase();
-    let fit = if lower.ends_with(".svg") || lower.ends_with(".png") {
-        " contain"
-    } else {
-        ""
-    };
-    format!(
-        r#"<figure class="kp-fig{fit}" hidden><img src="/img/e/{id}" alt="{label}" decoding="async"><figcaption class="kp-credit"></figcaption></figure>"#,
-        id = html_escape(&e.id),
-        label = html_escape(&e.label),
-    )
 }
 
 /// Pergunta seguinte no card do resumo (desktop): nova busca já no modo Perguntar.

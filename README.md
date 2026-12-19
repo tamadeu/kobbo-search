@@ -2,6 +2,15 @@
 
 Search engine da Kobbo: crawler próprio + índice de busca, em Rust.
 
+| Pasta | O que é | Imagem |
+|---|---|---|
+| [`backend/`](backend) | Crawler, índice, APIs `/api/*` e área admin (`/admin`, React embutido no binário) | `ghcr.io/tamadeu/kobbo-search` |
+| [`web/`](web) | Página pública da busca, em SvelteKit (renderiza no servidor, consome `/api`) | `ghcr.io/tamadeu/kobbo-search-web` |
+
+Os dois ficam no **mesmo domínio**: o Traefik manda `/api` e `/admin` para o backend e todo o
+resto para o frontend (ver [Deploy no Dokploy](#deploy-no-dokploy)). Assim não há CORS e os
+cookies do admin continuam valendo.
+
 ```
 sementes + sitemaps
    → fronteira (RocksDB) → politeness por host → robots.txt → fetch
@@ -21,7 +30,7 @@ busca: operadores → BM25 tolerante (prefixo/erros) + semântica → fusão RRF
 | **RocksDB** | Estado do crawler: URLs vistas, fronteira com agenda por host, metadados de página, cache de robots.txt | Embutido no processo, em `$DATA_DIR/rocksdb` |
 | **Tantivy** | Índice invertido com BM25 e analisador para português (sem acento + stemmer) | `$DATA_DIR/index` |
 | **WARC** | Resposta HTTP bruta, reprocessável. Rotaciona a cada `WARC_ROTATE_BYTES` e sobe para o bucket | `$DATA_DIR/warc` → `s3://kobbo-search-warc/warc/AAAA/MM/DD/` |
-| **ClickHouse** | `crawl_log` (uma linha por URL) e `links` (grafo para PageRank). Opcional | Schema em [`sql/clickhouse.sql`](sql/clickhouse.sql) |
+| **ClickHouse** | `crawl_log` (uma linha por URL) e `links` (grafo para PageRank). Opcional | Schema em [`backend/sql/clickhouse.sql`](backend/sql/clickhouse.sql) |
 | **HostRank** | PageRank por host calculado do grafo do ClickHouse | `$DATA_DIR/hostrank.tsv` |
 | **API de busca** | Página de resultados e JSON | `HTTP_ADDR` (ex: `0.0.0.0:8080`) |
 
@@ -92,10 +101,15 @@ ranking. Relatórios em **/admin/searches**. As tabelas são criadas sozinhas ao
 Com `HTTP_ADDR=0.0.0.0:8080` o próprio container do crawler serve a busca (o índice é
 recarregado sozinho a cada commit). Aponte um domínio para a porta 8080 no Dokploy.
 
-- `GET /` página de busca e resultados (HTML do servidor, sem JS, modo escuro automático)
-- `GET /api/search?q=vinho+tinto&page=1&limit=10` JSON com `total`, `took_ms`, `semantic`,
-  `did_you_mean`, `corrected_from` e `hits[]` (`url`, `host`, `title`, `snippet` em HTML com
-  `<b>`, `score`, `bm25`, `semantic`, `host_rank`, `click_boost`)
+- `GET /` página de busca própria do backend (reserva; em produção quem serve `/` é o `web/`)
+- `GET /api/home` JSON da página inicial: `docs`, `top` (buscas em alta), `answer_enabled`
+- `GET /api/search?q=vinho+tinto&page=1&limit=10&ia=1&e=Q123` JSON com `total`, `took_ms`,
+  `semantic`, `did_you_mean`, `corrected_from`, `page`, `pages`, `related` (buscas para
+  aprofundar), `entity` (ficha da entidade ou `null`), `answer` (`enabled`, `auto`) e `hits[]`
+  (`url`, `host`, `title`, `snippet` em HTML com `<b>`, `score`, `bm25`, `semantic`,
+  `host_rank`, `click_boost`)
+- `GET /api/entity/summary?id=Q123` parágrafo da Wikipedia e crédito da imagem
+- `GET /api/entity/image/Q123` imagem da ficha (Commons, em cache no disco)
 - `GET /api/suggest?q=vinho+t` lista de sugestões
 - `POST /api/click` `{"q","url","pos"}` registra clique
 - `GET /api/answer?q=` resposta com IA em Server-Sent Events (`sources`, `delta`, `done`, `error`)
@@ -111,7 +125,7 @@ Em `/admin`, protegida pela variável `ADMIN_PASSWORD` (sem ela, a área fica de
 Use uma senha longa: o login fica no mesmo domínio público da busca.
 
 É um app React com [shadcn/ui](https://ui.shadcn.com) (Vite + Tailwind v4 + Radix + Recharts)
-em `admin-ui/`, compilado no Docker e **embutido no binário** (rust-embed): continua sendo um
+em `backend/admin-ui/`, compilado no Docker e **embutido no binário** (rust-embed): continua sendo um
 único container. O app conversa com o servidor por APIs JSON em `/admin/api/*`.
 
 - **Painel** ao vivo (5 s): documentos no índice, páginas buscadas, ritmo, erros, fronteira,
@@ -135,9 +149,9 @@ desloga. As páginas têm `noindex`.
 ### Desenvolvendo o admin
 
 ```bash
-cd admin-ui && npm install
+cd backend/admin-ui && npm install
 KOBBO_URL=http://localhost:8080 npm run dev   # proxy de /admin/api para um crawl local
-npm run build                                  # gera admin-ui/dist, embutido no próximo cargo build
+npm run build                                  # gera backend/admin-ui/dist, embutido no próximo cargo build
 ```
 
 ## Painel de entidades
@@ -199,8 +213,14 @@ Restaurar:
 
 ## CI e deploy por imagem
 
-`.github/workflows/ci.yml` roda formatação, build do admin e `cargo test --release` em todo push e
-PR (mudanças só em `.md` e `.env.example` não disparam). Na `main`, compila o binário ali mesmo,
+Um workflow por pasta, cada um só roda quando a sua pasta muda:
+
+- `.github/workflows/web.yml` (`web/`): `svelte-check`, build e, na `main`, a imagem
+  `ghcr.io/tamadeu/kobbo-search-web` e o webhook `DOKPLOY_WEB_WEBHOOK_URL`. Leva 1 a 2 minutos.
+- `.github/workflows/backend.yml` (`backend/`): o descrito abaixo.
+
+O do backend roda formatação, build do admin e `cargo test --release` em todo push e PR
+(mudanças só em `.md` e `.env.example` não disparam). Na `main`, compila o binário ali mesmo,
 com o cache do Rust (as dependências compiladas ficam guardadas entre execuções), e monta a imagem
 com `Dockerfile.ci`, que só copia o binário pronto para um Debian trixie. Depois publica em
 `ghcr.io/tamadeu/kobbo-search:latest` (e `:<sha>`) e chama o webhook do Dokploy. Trocar uma imagem
@@ -218,6 +238,25 @@ Para ligar no Dokploy (uma vez):
    `DOKPLOY_WEBHOOK_URL` (Settings → Secrets and variables → Actions).
 
 Sem o secret, a imagem é publicada e o deploy fica manual (botão Deploy no Dokploy).
+
+### Frontend (`web/`) no Dokploy
+
+1. Nova **Application** → Provider **Docker**, imagem `ghcr.io/tamadeu/kobbo-search-web:latest`,
+   mesmo registry do backend. Precisa estar na mesma rede do backend.
+2. **Environment** (modelo em `web/.env.example`):
+   - `BACKEND_URL=http://<nome interno do app do backend>:8080`
+   - `ORIGIN=https://search.kobbo.com.br`
+   - `ADDRESS_HEADER=X-Forwarded-For` e `XFF_DEPTH=1` (IP real do visitante, vindo do Traefik)
+3. **Domínio**: `search.kobbo.com.br`, path `/`, porta **3000**.
+4. No app do **backend**, troque o domínio atual por dois, no mesmo host e porta 8080: path
+   **`/api`** e path **`/admin`**. O Traefik prefere a regra mais específica, então essas rotas
+   vão para o backend e o resto para o frontend.
+5. Deployments do app web → copie a Webhook URL e salve no GitHub como secret
+   `DOKPLOY_WEB_WEBHOOK_URL`.
+
+Sem roteamento por caminho (testes, um único domínio só para o frontend), `PROXY_BACKEND=true`
+faz o próprio servidor do frontend repassar `/api` e `/admin` ao `BACKEND_URL`, inclusive o
+streaming do resumo com IA.
 
 ## Deploy no Dokploy
 
@@ -260,13 +299,21 @@ O container trata `SIGTERM`: termina as requisições em andamento, fecha e envi
 ## Desenvolvimento
 
 ```bash
+cd backend
 cargo test
 DATA_DIR=./data SEEDS=https://exemplo.com.br/ cargo run -- crawl
+
+cd ../web
+npm install
+BACKEND_URL=http://127.0.0.1:8080 npm run dev   # /api e /admin vão para o backend local
 ```
 
-Compilar exige `clang`/`libclang`, `cmake` e `g++` (RocksDB e USearch). Sem
-`admin-ui/dist`, o `build.rs` cria uma página provisória para o admin; rode `npm run build` em
-`admin-ui/` para ter o app de verdade.
+Compilar o backend exige `clang`/`libclang`, `cmake` e `g++` (RocksDB e USearch). Sem
+`backend/admin-ui/dist`, o `build.rs` cria uma página provisória para o admin; rode
+`npm run build` em `backend/admin-ui/` para ter o app de verdade.
+
+O frontend usa SvelteKit 3 (Svelte 5 com runes); o estilo em `web/src/app.css` é o mesmo da
+página do backend.
 
 ## Próximos passos
 

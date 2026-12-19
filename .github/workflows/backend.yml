@@ -1,21 +1,21 @@
-# Testes em todo push/PR; na main, a imagem no GHCR e o aviso ao Dokploy.
+# Backend (pasta backend/): testes em todo push/PR; na main, a imagem no GHCR e o aviso ao Dokploy.
 #
 # O binário é compilado aqui mesmo, com o cache do Rust (dependências compiladas ficam
 # guardadas entre execuções), e a imagem só copia o binário pronto (Dockerfile.ci).
 # Assim, trocar uma imagem ou um texto recompila só o código do Kobbo Search, não
 # RocksDB, Tantivy e Candle.
-name: CI
+name: Backend
 
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", ".env.example", "LICENSE"]
+    paths: ["backend/**", "!backend/**.md", "!backend/.env.example", ".github/workflows/backend.yml"]
   pull_request:
-    paths-ignore: ["**.md", ".env.example", "LICENSE"]
+    paths: ["backend/**", "!backend/**.md", "!backend/.env.example", ".github/workflows/backend.yml"]
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: backend-${{ github.ref }}
   # na main nunca cancela: uma imagem pela metade custa caro (o push seguinte espera)
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -33,6 +33,9 @@ jobs:
       packages: write
     env:
       DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+    defaults:
+      run:
+        working-directory: backend
     steps:
       - uses: actions/checkout@v4
 
@@ -47,16 +50,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+          workspaces: backend
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: admin-ui/package-lock.json
+          cache-dependency-path: backend/admin-ui/package-lock.json
 
       - name: Admin (tipos + build)
-        working-directory: admin-ui
+        working-directory: backend/admin-ui
         run: npm ci --no-audit --no-fund && npm run build
 
       - uses: actions/setup-python@v5
@@ -93,8 +97,8 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/build-push-action@v6
         with:
-          context: image
-          file: image/Dockerfile.ci
+          context: backend/image
+          file: backend/image/Dockerfile.ci
           push: true
           tags: |
             ${{ env.IMAGE }}:latest
