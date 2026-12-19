@@ -363,6 +363,10 @@ pub struct LlmConfig {
     pub llm_api_key: Option<String>,
     #[arg(long, env = "LLM_MODEL", default_value = "gpt-4o-mini")]
     pub llm_model: String,
+    /// Limite de tokens da resposta. Modelos com raciocínio ("thinking") gastam parte
+    /// disso pensando antes de escrever; com pouco, a resposta sai vazia.
+    #[arg(long, env = "LLM_MAX_TOKENS", default_value_t = 2000)]
+    pub llm_max_tokens: u32,
     /// Respostas geradas ao mesmo tempo
     #[arg(long, env = "LLM_MAX_CONCURRENT", default_value_t = 3)]
     pub llm_max_concurrent: usize,

@@ -187,7 +187,7 @@ impl AnswerService {
                 "model": self.cfg.llm_model,
                 "stream": true,
                 "temperature": 0.2,
-                "max_tokens": 600,
+                "max_tokens": self.cfg.llm_max_tokens,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": format!("Pergunta: {query}\n\nFontes:\n{ctx}")}
@@ -216,10 +216,16 @@ impl AnswerService {
 
             let mut full = String::new();
             let mut buf = String::new();
+            let mut raw = String::new(); // começo do corpo, para quando não vier em SSE
+            let mut st = StreamState::default();
             let mut bytes = resp.bytes_stream();
             'outer: while let Some(chunk) = bytes.next().await {
                 let Ok(chunk) = chunk else { break };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
+                let text = String::from_utf8_lossy(&chunk);
+                if raw.len() < 64 * 1024 {
+                    raw.push_str(&text);
+                }
+                buf.push_str(&text);
                 while let Some(nl) = buf.find('\n') {
                     let line = buf[..nl].trim().to_owned();
                     buf.drain(..=nl);
@@ -228,17 +234,23 @@ impl AnswerService {
                     if data == "[DONE]" {
                         break 'outer;
                     }
-                    let delta = serde_json::from_str::<serde_json::Value>(data)
-                        .ok()
-                        .and_then(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_owned));
-                    if let Some(d) = delta.filter(|d| !d.is_empty()) {
+                    if let Some(d) = st.feed(data).filter(|d| !d.is_empty()) {
                         full.push_str(&d);
                         yield Ok(Event::default().event("delta").data(d));
                     }
                 }
             }
+            // provedor que ignorou "stream": resposta inteira em JSON
+            if full.is_empty() && st.events == 0 {
+                if let Some(t) = non_stream_content(&raw) {
+                    full = t.clone();
+                    yield Ok(Event::default().event("delta").data(t));
+                }
+            }
             if full.trim().is_empty() {
-                yield Ok(Event::default().event("error").data("A IA não retornou texto."));
+                let why = st.empty_reason(&raw);
+                warn!(modelo = %self.cfg.llm_model, max_tokens = self.cfg.llm_max_tokens, motivo = %why.log, "resposta da IA vazia");
+                yield Ok(Event::default().event("error").data(why.user));
                 return;
             }
             {
@@ -256,6 +268,93 @@ impl AnswerService {
     }
 }
 
+/// O que se viu no stream da IA, para explicar uma resposta vazia.
+#[derive(Default)]
+struct StreamState {
+    events: usize,
+    reasoning_chars: usize,
+    finish: Option<String>,
+    error: Option<String>,
+}
+
+struct EmptyReason {
+    user: String,
+    log: String,
+}
+
+impl StreamState {
+    /// Um `data:` do SSE; devolve o texto novo da resposta, se houver.
+    fn feed(&mut self, data: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(data).ok()?;
+        self.events += 1;
+        if let Some(e) = v.get("error") {
+            self.error = Some(
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| e.to_string()),
+            );
+            return None;
+        }
+        let ch = &v["choices"][0];
+        if let Some(f) = ch["finish_reason"].as_str() {
+            self.finish = Some(f.to_owned());
+        }
+        let delta = &ch["delta"];
+        for k in ["reasoning_content", "reasoning"] {
+            if let Some(r) = delta[k].as_str() {
+                self.reasoning_chars += r.len();
+            }
+        }
+        delta["content"].as_str().map(str::to_owned)
+    }
+
+    fn empty_reason(&self, raw: &str) -> EmptyReason {
+        if let Some(e) = &self.error {
+            return EmptyReason {
+                user: "O serviço de IA devolveu um erro.".into(),
+                log: format!("erro no stream: {e}"),
+            };
+        }
+        if self.finish.as_deref() == Some("length") {
+            return EmptyReason {
+                user: "A IA atingiu o limite de tokens antes de responder.".into(),
+                log: format!(
+                    "finish_reason=length com {} caracteres de raciocínio: aumente LLM_MAX_TOKENS \
+                     ou use um modelo sem raciocínio",
+                    self.reasoning_chars
+                ),
+            };
+        }
+        if self.finish.as_deref() == Some("content_filter") {
+            return EmptyReason {
+                user: "A IA não respondeu por causa do filtro de conteúdo do provedor.".into(),
+                log: "finish_reason=content_filter".into(),
+            };
+        }
+        EmptyReason {
+            user: "A IA não retornou texto.".into(),
+            log: format!(
+                "{} eventos, finish_reason={:?}, raciocínio={} caracteres, início do corpo: {}",
+                self.events,
+                self.finish,
+                self.reasoning_chars,
+                raw.chars().take(300).collect::<String>()
+            ),
+        }
+    }
+}
+
+/// Texto de uma resposta não-SSE (`choices[0].message.content`).
+fn non_stream_content(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn json_event<T: Serialize>(name: &str, v: &T) -> Event {
     Event::default()
         .event(name)
@@ -264,6 +363,37 @@ fn json_event<T: Serialize>(name: &str, v: &T) -> Event {
 
 #[cfg(test)]
 mod tests {
+    use super::{StreamState, non_stream_content};
+
+    #[test]
+    fn stream_reads_content_and_explains_empty() {
+        let mut st = StreamState::default();
+        assert_eq!(
+            st.feed(r#"{"choices":[{"delta":{"content":"Olá"}}]}"#)
+                .as_deref(),
+            Some("Olá")
+        );
+        let mut st = StreamState::default();
+        assert_eq!(
+            st.feed(r#"{"choices":[{"delta":{"reasoning_content":"pensando..."}}]}"#),
+            None
+        );
+        st.feed(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#);
+        let why = st.empty_reason("");
+        assert!(why.user.contains("limite de tokens"), "{}", why.user);
+        assert!(why.log.contains("11 caracteres"), "{}", why.log);
+        let mut st = StreamState::default();
+        st.feed(r#"{"error":{"message":"model not found"}}"#);
+        assert!(st.empty_reason("").log.contains("model not found"));
+    }
+
+    #[test]
+    fn non_stream_json_body() {
+        let raw = r#"{"choices":[{"message":{"role":"assistant","content":" Resposta [1] "}}]}"#;
+        assert_eq!(non_stream_content(raw).as_deref(), Some("Resposta [1]"));
+        assert_eq!(non_stream_content("data: {}"), None);
+    }
+
     use super::*;
 
     #[test]
