@@ -1,5 +1,6 @@
 import type { Handle } from '@sveltejs/kit/hooks';
 import { BACKEND_URL, PROXY_BACKEND } from '$app/env/private';
+import { visitorIp } from '#lib/server/backend';
 
 /** Cabeçalhos que não podem ser repassados como vieram (fetch já descomprime o corpo). */
 const HOP = ['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'host'];
@@ -16,7 +17,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 	const headers = new Headers(event.request.headers);
 	for (const h of HOP) headers.delete(h);
-	headers.set('x-forwarded-for', event.getClientAddress());
+	headers.set('x-forwarded-for', visitorIp(event.request, event.getClientAddress));
 	const method = event.request.method;
 	const hasBody = !['GET', 'HEAD'].includes(method);
 	const r = await fetch(`${BACKEND_URL}${path}${event.url.search}`, {

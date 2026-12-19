@@ -73,8 +73,10 @@
 		timer = setTimeout(async () => {
 			try {
 				const r = await fetch('/api/suggest?q=' + encodeURIComponent(v));
+				// 429 (limite de uso) ou erro: sem sugestões desta vez
+				const list: unknown = r.ok ? await r.json() : [];
 				if (value === v) {
-					items = await r.json();
+					items = Array.isArray(list) ? list : [];
 					sel = -1;
 				}
 			} catch {

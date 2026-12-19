@@ -262,17 +262,6 @@ fn json_event<T: Serialize>(name: &str, v: &T) -> Event {
         .data(serde_json::to_string(v).unwrap_or_else(|_| "[]".into()))
 }
 
-/// IP do cliente atrás do Traefik (X-Forwarded-For) — só para o limite de uso.
-pub fn client_ip(headers: &axum::http::HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|| "local".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

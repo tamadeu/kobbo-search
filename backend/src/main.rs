@@ -10,6 +10,7 @@ mod index;
 mod parse;
 mod query;
 mod rank;
+mod ratelimit;
 mod robots;
 mod s3;
 mod server;

@@ -101,7 +101,7 @@ ranking. Relatórios em **/admin/searches**. As tabelas são criadas sozinhas ao
 Com `HTTP_ADDR=0.0.0.0:8080` o próprio container do crawler serve a busca (o índice é
 recarregado sozinho a cada commit). Aponte um domínio para a porta 8080 no Dokploy.
 
-- `GET /` página de busca própria do backend (reserva; em produção quem serve `/` é o `web/`)
+- `GET /` só um aviso: a página de busca é o `web/`
 - `GET /api/home` JSON da página inicial: `docs`, `top` (buscas em alta), `answer_enabled`
 - `GET /api/search?q=vinho+tinto&page=1&limit=10&ia=1&e=Q123` JSON com `total`, `took_ms`,
   `semantic`, `did_you_mean`, `corrected_from`, `page`, `pages`, `related` (buscas para
@@ -114,6 +114,13 @@ recarregado sozinho a cada commit). Aponte um domínio para a porta 8080 no Dokp
 - `POST /api/click` `{"q","url","pos"}` registra clique
 - `GET /api/answer?q=` resposta com IA em Server-Sent Events (`sources`, `delta`, `done`, `error`)
 - `GET /healthz`
+
+**Limite de uso por IP** (balde por minuto, resposta 429 com `Retry-After`):
+`RATE_SEARCH_PER_MIN` (padrão 30, busca e resumo com IA), `RATE_SUGGEST_PER_MIN` (120) e
+`RATE_OTHER_PER_MIN` (300, o resto de `/api`). `/admin` e `/healthz` ficam de fora; `0`
+desliga. O IP é o último endereço do `X-Forwarded-For` (o que o Traefik viu), e IPv6 conta
+por faixa /64. Atrás de outro proxy (Cloudflare), defina `RATE_IP_HEADER=cf-connecting-ip`.
+O frontend repassa o IP do visitante, então o limite vale também para as páginas.
 
 Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obrigatórios (200
 candidatos) + até 100 vizinhos semânticos acima de `SEMANTIC_MIN_SIM`, fundidos por RRF e
