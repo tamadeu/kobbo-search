@@ -123,7 +123,8 @@ por faixa /64. Atrás de outro proxy (Cloudflare), defina `RATE_IP_HEADER=cf-con
 O frontend repassa o IP do visitante, então o limite vale também para as páginas.
 
 Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obrigatórios (200
-candidatos) + até 100 vizinhos semânticos acima de `SEMANTIC_MIN_SIM`, fundidos por RRF e
+candidatos) + até 100 vizinhos semânticos acima de `SEMANTIC_MIN_SIM` (padrão 0,85; o e5-small
+põe quase tudo acima de 0,80), fundidos por RRF e
 multiplicados por `1 + 0,3 × ln(1 + hostrank)` e pelo reforço de cliques.
 
 ## Área admin
@@ -206,6 +207,11 @@ feitas. As notas ficam no ClickHouse (`eval_judgments`) e alimentam:
   3 minutos depois de cada deploy e quando você pede, com histórico em `eval_runs` e a lista
   das piores buscas. A cobertura mostra quantos dos 10 primeiros resultados têm nota: abaixo de
   ~70% a nota é pouco confiável e vale avaliar mais.
+- **Páginas coringa**: modelos de portal, telas de login e páginas só de menu ficam perto de
+  buscas sobre qualquer assunto. A cada 6 h, 48 buscas de assuntos bem diferentes procuram as
+  páginas que aparecem entre as vizinhas de 4 ou mais delas; essas não entram como resultado só
+  da semântica (continuam aparecendo quando batem nas palavras). Resultados só da semântica
+  também têm o bônus de HostRank limitado a 1,15×.
 - **Calibração do `SEMANTIC_MIN_SIM`**: além dos 10 resultados de hoje, a tela mostra alguns que
   vêm só da semântica e ficariam logo abaixo do corte. Com 20+ notas nesses resultados, o admin
   recomenda o menor corte em que pelo menos 70% dos semânticos são bons, e o botão **Aplicar**

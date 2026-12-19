@@ -201,6 +201,8 @@ const SEMANTIC_CANDIDATES: usize = 100;
 /// Reciprocal Rank Fusion
 const RRF_K: f32 = 60.0;
 const SEMANTIC_WEIGHT: f32 = 0.8;
+/// Teto do bônus de HostRank para resultados que vieram só da semântica.
+const SEMANTIC_ONLY_MAX_HOST_BOOST: f32 = 1.15;
 
 pub struct SearchService {
     index: Index,
@@ -415,7 +417,7 @@ impl SearchService {
                 .vectors
                 .search(&qv, SEMANTIC_CANDIDATES)?
                 .into_iter()
-                .filter(|(_, sim)| *sim >= floor)
+                .filter(|(url, sim)| *sim >= floor && !sem.is_hub(url))
                 .collect();
             if !near.is_empty() {
                 // da URL para o documento, aplicando os mesmos filtros/frases/exclusões
@@ -482,7 +484,11 @@ impl SearchService {
             let doc: TantivyDocument = searcher.doc(c.addr)?;
             let url = get(&doc, f.url);
             let host = get(&doc, f.host);
-            let (host_rank, host_boost) = self.ranks.boost(&host);
+            let (host_rank, mut host_boost) = self.ranks.boost(&host);
+            // sem nenhuma palavra da busca, um site grande não pode subir só pelo tamanho
+            if c.bm25_rank.is_none() {
+                host_boost = host_boost.min(SEMANTIC_ONLY_MAX_HOST_BOOST);
+            }
             let click_boost = self.signals.click_boost(&norm_q, &url);
             let rrf = c
                 .bm25_rank

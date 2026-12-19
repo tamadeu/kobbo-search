@@ -265,6 +265,22 @@ impl Crawler {
             set_status("pronta");
             info!(vetores = sem.vectors.len(), "busca semântica pronta");
 
+            // páginas coringa: agora e a cada 6 h (o índice cresce e muda)
+            {
+                let sem = sem.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let s = sem.clone();
+                        match tokio::task::spawn_blocking(move || s.refresh_hubs()).await {
+                            Ok(Ok(n)) => info!(paginas = n, "páginas coringa da semântica"),
+                            Ok(Err(e)) => warn!("detectando páginas coringa: {e:#}"),
+                            Err(e) => warn!("detectando páginas coringa: {e}"),
+                        }
+                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                    }
+                });
+            }
+
             // primeira vez: gera vetores para o que já está no índice
             if sem.vectors.len() == 0 && self.store.embed_queue_len() == 0 {
                 match self.enqueue_all_for_embedding().await {

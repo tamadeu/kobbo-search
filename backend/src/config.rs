@@ -338,7 +338,7 @@ pub struct SemanticConfig {
     #[arg(long, env = "EMBED_BATCH", default_value_t = 8)]
     pub embed_batch: usize,
     /// Similaridade mínima (cosseno) para um resultado semântico entrar
-    #[arg(long, env = "SEMANTIC_MIN_SIM", default_value_t = 0.80)]
+    #[arg(long, env = "SEMANTIC_MIN_SIM", default_value_t = 0.85)]
     pub semantic_min_sim: f32,
 }
 

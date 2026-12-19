@@ -21,7 +21,69 @@ pub struct Semantic {
     /// Similaridade mínima para um vizinho entrar nos resultados (bits de um f32;
     /// o admin muda sem redeploy)
     min_sim: std::sync::atomic::AtomicU32,
+    /// Páginas "coringa": ficam perto de buscas sobre qualquer assunto (modelos de portal,
+    /// telas de login, páginas só de menu). Não entram como resultado só da semântica.
+    hubs: std::sync::RwLock<std::collections::HashSet<String>>,
 }
+
+/// Buscas de assuntos bem diferentes entre si. Uma página que aparece entre as vizinhas
+/// de várias delas não é sobre nenhum desses assuntos: é coringa.
+const HUB_PROBES: [&str; 48] = [
+    "receita de bolo de chocolate",
+    "resultado do jogo de futebol",
+    "previsão do tempo para amanhã",
+    "como trocar o pneu do carro",
+    "história do império romano",
+    "tutorial de programação em python",
+    "sintomas de gripe e resfriado",
+    "cotação do dólar hoje",
+    "filmes em cartaz no cinema",
+    "inscrição para concurso público",
+    "vinho tinto seco",
+    "apartamento para alugar",
+    "curso de inglês online",
+    "carro elétrico autonomia",
+    "letra de música sertaneja",
+    "como declarar imposto de renda",
+    "praias do nordeste para viajar",
+    "como plantar tomate em vaso",
+    "ração para cachorro filhote",
+    "vagas de emprego para motorista",
+    "celular com câmera boa e barato",
+    "pontos turísticos de curitiba",
+    "exercícios para dor nas costas",
+    "como fazer currículo",
+    "jogos de videogame lançamentos",
+    "aposentadoria pelo inss",
+    "decoração de sala pequena",
+    "dieta para emagrecer",
+    "como abrir uma empresa mei",
+    "série de ficção científica",
+    "preço da gasolina",
+    "como cuidar de orquídea",
+    "maquiagem para iniciantes",
+    "astronomia planetas do sistema solar",
+    "receita de feijoada",
+    "loja de roupas femininas",
+    "seguro de carro mais barato",
+    "como aprender violão",
+    "notícias de economia",
+    "festa de aniversário infantil",
+    "manutenção de ar condicionado",
+    "livros de romance mais vendidos",
+    "vacina para gatos",
+    "como investir em renda fixa",
+    "academia musculação treino",
+    "receita de pão caseiro",
+    "eleições municipais",
+    "reforma de banheiro",
+];
+
+/// Em quantas buscas de teste uma página precisa aparecer para ser coringa.
+const HUB_MIN_PROBES: usize = 4;
+const HUB_NEIGHBORS: usize = 50;
+/// Com poucos vetores toda página é vizinha de tudo; abaixo disso não há coringas.
+const HUB_MIN_VECTORS: usize = 5_000;
 
 impl Semantic {
     pub fn new(embedder: Embedder, vectors: crate::vectors::VectorIndex, min_sim: f32) -> Self {
@@ -29,7 +91,39 @@ impl Semantic {
             embedder,
             vectors,
             min_sim: std::sync::atomic::AtomicU32::new(min_sim.to_bits()),
+            hubs: Default::default(),
         }
+    }
+
+    pub fn is_hub(&self, url: &str) -> bool {
+        self.hubs.read().unwrap().contains(url)
+    }
+
+    pub fn hub_count(&self) -> usize {
+        self.hubs.read().unwrap().len()
+    }
+
+    /// Recalcula as páginas coringa (alguns segundos de CPU; rodar fora do runtime).
+    pub fn refresh_hubs(&self) -> Result<usize> {
+        if self.vectors.len() < HUB_MIN_VECTORS {
+            self.hubs.write().unwrap().clear();
+            return Ok(0);
+        }
+        let mut seen: std::collections::HashMap<String, usize> = Default::default();
+        for p in HUB_PROBES {
+            let v = self.embedder.embed_query(p)?;
+            for (url, _) in self.vectors.search(&v, HUB_NEIGHBORS)? {
+                *seen.entry(url).or_default() += 1;
+            }
+        }
+        let hubs: std::collections::HashSet<String> = seen
+            .into_iter()
+            .filter(|(_, n)| *n >= HUB_MIN_PROBES)
+            .map(|(u, _)| u)
+            .collect();
+        let n = hubs.len();
+        *self.hubs.write().unwrap() = hubs;
+        Ok(n)
     }
 
     pub fn min_sim(&self) -> f32 {

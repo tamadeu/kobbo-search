@@ -392,8 +392,39 @@ function CalibrationCard({
         {changed && !e.can_set_min_sim && (
           <p className="text-muted-foreground text-xs">Só dá para aplicar com o crawler e a semântica rodando neste processo.</p>
         )}
+        {e.can_set_min_sim && <ManualMinSim current={e.min_sim} onApply={onApply} busy={busy} />}
       </CardContent>
     </Card>
+  )
+}
+
+function ManualMinSim({ current, onApply, busy }: { current: number | null; onApply: (v: number) => void; busy: boolean }) {
+  const [v, setV] = useState(current != null ? current.toFixed(2) : "")
+  const num = Number(v.replace(",", "."))
+  const valid = Number.isFinite(num) && num >= 0.5 && num <= 0.99
+  return (
+    <form
+      className="flex items-center gap-2 border-t pt-3"
+      onSubmit={(ev) => {
+        ev.preventDefault()
+        if (valid) onApply(num)
+      }}
+    >
+      <label htmlFor="minsim" className="text-muted-foreground shrink-0 text-sm">
+        Outro valor
+      </label>
+      <Input
+        id="minsim"
+        inputMode="decimal"
+        value={v}
+        onChange={(ev) => setV(ev.target.value)}
+        className="h-8 w-20"
+        aria-invalid={!valid}
+      />
+      <Button type="submit" size="sm" variant="outline" disabled={busy || !valid || (current != null && Math.abs(num - current) < 0.005)}>
+        Aplicar
+      </Button>
+    </form>
   )
 }
 

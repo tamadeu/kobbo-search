@@ -572,6 +572,14 @@ impl Monitor {
                 "gauge",
                 s.vectors as f64,
             );
+            if let Some(sem) = st.search.semantic.get() {
+                g(
+                    "kobbo_semantic_hubs",
+                    "Páginas coringa fora dos resultados só da semântica",
+                    "gauge",
+                    sem.hub_count() as f64,
+                );
+            }
             g(
                 "kobbo_embed_queue",
                 "Páginas esperando embedding",
