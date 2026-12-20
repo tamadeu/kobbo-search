@@ -226,6 +226,20 @@ kobbo-search entities import ./amostra.json.gz       # importação única (arqu
 kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
 ```
 
+## Data de publicação
+
+O crawler lê a data de publicação de cada página: metadados de artigo
+(`article:published_time`, `datePublished`…), JSON-LD, `<time datetime>` marcado como publicação
+e, por último, a data no caminho da URL (`/2026/03/15/`). As datas ficam num índice lateral
+(`$DATA_DIR/pubdates.tsv`, entra no backup), sem mexer no índice de busca; na primeira execução,
+as páginas já indexadas ganham as datas que estão nas URLs.
+
+- **Filtro de período:** `?when=d` (24 h), `s` (semana), `m` (mês), `a` (ano) na API e no site.
+- **Frescor:** buscas de notícia ("notícias", "hoje", "ontem", "últimas", o ano corrente) dão
+  até 1,6× às páginas recentes (metade em ~4 dias); "notícias", "hoje" etc. não precisam estar
+  no texto.
+- A data aparece no começo do trecho de cada resultado ("há 5 h", "10 de set. de 2025").
+
 ## Avaliação da busca
 
 Em **Admin → Avaliação** você dá notas (Ruim, Parcial, Boa) aos resultados das buscas reais mais

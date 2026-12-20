@@ -35,6 +35,18 @@ export function urlPath(url: string): string {
 	}
 }
 
+/** "há 5 h", "ontem", "12 de mar." ou "12 de mar. de 2024". */
+export function pubDate(unix: number, now = Date.now()): string {
+	const ms = unix * 1000;
+	const h = (now - ms) / 3_600_000;
+	if (h < 1) return 'agora há pouco';
+	if (h < 24) return `há ${Math.floor(h)} h`;
+	if (h < 48) return 'ontem';
+	const d = new Date(ms);
+	const sameYear = d.getFullYear() === new Date(now).getFullYear();
+	return d.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) });
+}
+
 /** Link para uma busca. */
 export function searchHref(q: string, extra: Record<string, string | number | undefined> = {}) {
 	const p = new URLSearchParams({ q });

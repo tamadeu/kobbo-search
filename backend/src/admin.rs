@@ -627,7 +627,18 @@ async fn eval_query(
     let res = tokio::task::spawn_blocking(move || {
         let top = svc.search(&q2, 0, 10)?;
         let extra = match floor {
-            Some(f) => svc.search_with(&q2, 0, 30, Some(f))?.hits,
+            Some(f) => {
+                svc.search_with(
+                    &q2,
+                    0,
+                    30,
+                    crate::index::SearchOpts {
+                        min_sim: Some(f),
+                        ..Default::default()
+                    },
+                )?
+                .hits
+            }
             None => vec![],
         };
         anyhow::Ok((top, extra))

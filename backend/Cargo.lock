@@ -2040,6 +2040,7 @@ dependencies = [
  "memchr",
  "object_store",
  "rayon",
+ "regex",
  "reqwest",
  "rocksdb",
  "rust-embed",

@@ -47,6 +47,9 @@ struct SearchParams {
     /// entidade escolhida para a ficha (quando o nome é ambíguo), ex: Q127892
     #[serde(default)]
     e: Option<String>,
+    /// período: d (24 h), s (semana), m (mês), a (ano)
+    #[serde(default)]
+    when: Option<String>,
 }
 
 impl SearchParams {
@@ -123,8 +126,13 @@ async fn run_search(
     q: String,
     offset: usize,
     limit: usize,
+    when: Option<crate::pubdate::Recency>,
 ) -> Result<SearchResults, Response> {
-    tokio::task::spawn_blocking(move || svc.search(&q, offset, limit))
+    let opts = crate::index::SearchOpts {
+        when,
+        ..Default::default()
+    };
+    tokio::task::spawn_blocking(move || svc.search_with(&q, offset, limit, opts))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| format!("{e:#}")))
@@ -164,7 +172,8 @@ async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -
     let limit = p.limit.unwrap_or(PER_PAGE).clamp(1, MAX_LIMIT);
     let page_n = p.page();
     let offset = (page_n - 1) * limit;
-    let r = match run_search(st.search.clone(), p.q.clone(), offset, limit).await {
+    let when = p.when.as_deref().and_then(crate::pubdate::Recency::parse);
+    let r = match run_search(st.search.clone(), p.q.clone(), offset, limit, when).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };

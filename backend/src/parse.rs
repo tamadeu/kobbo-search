@@ -88,6 +88,8 @@ pub struct ParsedPage {
     pub nofollow: bool,
     /// Página de erro servida com status 2xx (não deve ser indexada)
     pub soft_error: bool,
+    /// Data de publicação (unix), dos metadados, JSON-LD, `<time>` ou da URL
+    pub published: Option<i64>,
 }
 
 fn clean(s: &str) -> String {
@@ -138,6 +140,8 @@ pub fn parse_html(page_url: &Url, html: &str) -> ParsedPage {
         .and_then(|b| b.value().attr("href"))
         .and_then(|h| page_url.join(h).ok())
         .unwrap_or_else(|| page_url.clone());
+
+    out.published = crate::pubdate::extract(&doc, page_url);
 
     out.canonical = doc
         .select(&SEL_CANONICAL)

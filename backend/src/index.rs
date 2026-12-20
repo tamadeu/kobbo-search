@@ -177,6 +177,8 @@ pub struct Hit {
     pub bm25: Option<f32>,
     /// Similaridade de cosseno (ausente quando não veio da semântica)
     pub semantic: Option<f32>,
+    /// data de publicação (unix), quando a página informa
+    pub published: Option<i64>,
     pub host_rank: f32,
     pub click_boost: f32,
     /// Multiplicador de relevância textual (palavra exata, domínio, título)
@@ -203,6 +205,19 @@ pub struct SearchResults {
 
 /// Candidatos do BM25 e da semântica que entram na fusão.
 const BM25_CANDIDATES: usize = 200;
+/// Com filtro de data, mais candidatos: muitos caem fora do período.
+const BM25_CANDIDATES_DATED: usize = 1000;
+
+/// Opções da busca além do texto.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchOpts {
+    /// piso próprio para a semântica (o admin usa um mais baixo na avaliação)
+    pub min_sim: Option<f32>,
+    /// só páginas publicadas neste período
+    pub when: Option<crate::pubdate::Recency>,
+    /// uso interno: a busca original pedia notícia (os marcadores já saíram do texto)
+    pub news: bool,
+}
 const SEMANTIC_CANDIDATES: usize = 100;
 /// Reciprocal Rank Fusion
 const RRF_K: f32 = 60.0;
@@ -244,6 +259,7 @@ pub struct SearchService {
     pub semantic: Arc<OnceLock<Arc<Semantic>>>,
     pub vocab: Arc<Vocab>,
     pub signals: Arc<Signals>,
+    pub dates: Arc<crate::pubdate::PubDates>,
 }
 
 struct Candidate {
@@ -278,6 +294,7 @@ impl SearchService {
             semantic,
             vocab,
             signals,
+            dates: Arc::new(crate::pubdate::PubDates::empty()),
         })
     }
 
@@ -291,10 +308,16 @@ impl SearchService {
 
     /// Busca com correção: se nada for encontrado e houver grafia melhor, busca por ela.
     pub fn search(&self, raw: &str, offset: usize, limit: usize) -> Result<SearchResults> {
-        self.search_with(raw, offset, limit, None)
+        self.search_with(raw, offset, limit, SearchOpts::default())
     }
 
     /// Similaridade mínima da semântica agora (`None` sem busca semântica carregada).
+    /// Índice das datas de publicação (o crawler atualiza).
+    pub fn with_dates(mut self, dates: Arc<crate::pubdate::PubDates>) -> Self {
+        self.dates = dates;
+        self
+    }
+
     pub fn semantic_min_sim(&self) -> Option<f32> {
         self.semantic.get().map(|s| s.min_sim())
     }
@@ -306,16 +329,25 @@ impl SearchService {
         raw: &str,
         offset: usize,
         limit: usize,
-        min_sim: Option<f32>,
+        opts: SearchOpts,
     ) -> Result<SearchResults> {
         let started = std::time::Instant::now();
+        // "notícias X": os marcadores só ligam o frescor, não são exigidos no texto
+        let mut opts = opts;
+        let stripped = if crate::pubdate::news_intent(&query::parse(raw).words) {
+            opts.news = true;
+            crate::pubdate::strip_news_markers(raw)
+        } else {
+            None
+        };
+        let raw = stripped.as_deref().unwrap_or(raw);
         let parsed = query::parse(raw);
         let correction = self.correction(raw, &parsed);
-        let mut res = self.search_parsed(raw, &parsed, offset, limit, min_sim)?;
+        let mut res = self.search_parsed(raw, &parsed, offset, limit, opts)?;
         if res.total == 0 {
             if let Some(c) = &correction {
                 let p2 = query::parse(c);
-                let mut r2 = self.search_parsed(c, &p2, offset, limit, min_sim)?;
+                let mut r2 = self.search_parsed(c, &p2, offset, limit, opts)?;
                 if r2.total > 0 {
                     r2.corrected_from = Some(raw.trim().to_owned());
                     r2.took_ms = started.elapsed().as_millis() as u64;
@@ -355,7 +387,7 @@ impl SearchService {
         parsed: &ParsedQuery,
         offset: usize,
         limit: usize,
-        min_sim: Option<f32>,
+        opts: SearchOpts,
     ) -> Result<SearchResults> {
         let f = self.fields;
         let mut res = SearchResults {
@@ -425,7 +457,15 @@ impl SearchService {
         let (top, bm25_total) = searcher.search(
             &bm25_q,
             &(
-                TopDocs::with_limit(BM25_CANDIDATES.max(offset + limit)).order_by_score(),
+                TopDocs::with_limit(
+                    if opts.when.is_some() {
+                        BM25_CANDIDATES_DATED
+                    } else {
+                        BM25_CANDIDATES
+                    }
+                    .max(offset + limit),
+                )
+                .order_by_score(),
                 Count,
             ),
         )?;
@@ -447,7 +487,7 @@ impl SearchService {
         let mut sem_only = 0usize;
         if let (Some(sem), false) = (self.semantic.get(), parsed.semantic.is_empty()) {
             res.semantic = true;
-            let floor = min_sim.unwrap_or_else(|| sem.min_sim());
+            let floor = opts.min_sim.unwrap_or_else(|| sem.min_sim());
             let qv = sem.embedder.embed_query(&parsed.semantic)?;
             let near: Vec<(String, f32, usize)> = sem
                 .vectors
@@ -510,6 +550,9 @@ impl SearchService {
         res.total = bm25_total + sem_only;
 
         // ---- fusão + sinais ----
+        let now = chrono::Utc::now().timestamp();
+        let cutoff = opts.when.map(|w| now - w.secs());
+        let news = opts.news || crate::pubdate::news_intent(&parsed.words);
         let norm_q = norm_query(raw);
         let get = |doc: &TantivyDocument, field: Field| {
             doc.get_first(field)
@@ -527,6 +570,17 @@ impl SearchService {
             if c.bm25_rank.is_none() {
                 host_boost = host_boost.min(SEMANTIC_ONLY_MAX_HOST_BOOST);
             }
+            let published = self.dates.get(&url);
+            if let Some(cutoff) = cutoff {
+                if published.is_none_or(|t| t < cutoff) {
+                    continue;
+                }
+            }
+            let fresh = if news {
+                crate::pubdate::freshness_boost(published, now)
+            } else {
+                1.0
+            };
             let click_boost = self.signals.click_boost(&norm_q, &url);
             let relevance = if c.bm25_rank.is_some() {
                 Relevance::of(&parsed.words, &doc, f, &url, &host)
@@ -543,11 +597,25 @@ impl SearchService {
                 + c.sem_rank
                     .map(|r| SEMANTIC_WEIGHT / (RRF_K + r as f32 + 1.0))
                     .unwrap_or(0.0);
-            let score = rrf * 1000.0 * host_boost * click_boost * relevance.factor;
-            scored.push((score, c, doc, url, host, host_rank, click_boost, relevance));
+            let score = rrf * 1000.0 * host_boost * click_boost * relevance.factor * fresh;
+            scored.push((
+                score,
+                c,
+                doc,
+                url,
+                host,
+                host_rank,
+                click_boost,
+                relevance,
+                published,
+            ));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         res.top_is_exact = scored.first().is_some_and(|s| s.7.all_exact);
+        if cutoff.is_some() {
+            // o total vira o que sobrou dentro do período (entre os candidatos vistos)
+            res.total = scored.len();
+        }
 
         let snippets = match &text_q {
             Some(q) => {
@@ -557,7 +625,7 @@ impl SearchService {
             }
             None => None,
         };
-        for (score, c, doc, url, host, host_rank, click_boost, relevance) in
+        for (score, c, doc, url, host, host_rank, click_boost, relevance, published) in
             scored.into_iter().skip(offset).take(limit)
         {
             // só da semântica: o trecho que aproximou a página da busca
@@ -589,6 +657,7 @@ impl SearchService {
                 host_rank,
                 click_boost,
                 relevance: relevance.factor,
+                published,
             });
         }
         Ok(res)

@@ -51,6 +51,7 @@ pub struct Crawler {
     pub semantic: Arc<OnceLock<Arc<Semantic>>>,
     semantic_status: RwLock<String>,
     pub vocab: Arc<Vocab>,
+    pub dates: Arc<crate::pubdate::PubDates>,
     pub signals: Arc<Signals>,
     embedded: AtomicU64,
     search: OnceLock<Arc<SearchService>>,
@@ -178,6 +179,7 @@ impl Crawler {
         let semantic_on = cfg.semantic.semantic;
         let s3 = crate::s3::client(&cfg.s3).unwrap_or(None);
         let vocab_path = cfg.storage.vocab_path();
+        let dates_path = cfg.storage.pubdates_path();
         let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
         let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
         if paused {
@@ -212,6 +214,7 @@ impl Crawler {
                 "desligada".into()
             }),
             vocab: Arc::new(Vocab::load(vocab_path)),
+            dates: Arc::new(crate::pubdate::PubDates::load(dates_path)),
             signals: Arc::new(Signals::default()),
             embedded: AtomicU64::new(0),
             search: OnceLock::new(),
@@ -376,6 +379,7 @@ impl Crawler {
 
     fn save_side_indexes(&self) {
         self.vocab.save();
+        self.dates.save();
         if let Some(s) = self.semantic.get() {
             match s.vectors.save() {
                 Ok(true) => debug!(vetores = s.vectors.len(), "índice vetorial gravado"),
@@ -689,14 +693,41 @@ impl Crawler {
         self.spawn_backups();
 
         // serviço de busca (usado pela API e para popular vocabulário/vetores)
-        let svc = Arc::new(SearchService::open(
-            &self.cfg.storage.index_path(),
-            HostRanks::load(self.cfg.storage.hostrank_path()),
-            self.vocab.clone(),
-            self.signals.clone(),
-            self.semantic.clone(),
-        )?);
+        let svc = Arc::new(
+            SearchService::open(
+                &self.cfg.storage.index_path(),
+                HostRanks::load(self.cfg.storage.hostrank_path()),
+                self.vocab.clone(),
+                self.signals.clone(),
+                self.semantic.clone(),
+            )?
+            .with_dates(self.dates.clone()),
+        );
         let _ = self.search.set(svc.clone());
+
+        // datas vazias com índice cheio (1ª execução desta versão): as que estão na URL já valem;
+        // as dos metadados chegam quando o crawler volta a cada página
+        if self.dates.len() == 0 && svc.num_docs() > 0 {
+            let (d, s2) = (self.dates.clone(), svc.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut found = 0usize;
+                let n = s2.for_each_doc(|url, _, _, _| {
+                    if let Some(t) = url::Url::parse(url)
+                        .ok()
+                        .and_then(|u| crate::pubdate::from_url(&u))
+                    {
+                        d.set(url, Some(t));
+                        found += 1;
+                    }
+                });
+                d.save();
+                info!(
+                    paginas = n.unwrap_or(0),
+                    com_data = found,
+                    "datas de publicação tiradas das URLs"
+                );
+            });
+        }
 
         // vocabulário vazio com índice cheio (1ª execução desta versão): popula a partir do índice
         if self.vocab.len() == 0 && svc.num_docs() > 0 {
@@ -1130,6 +1161,7 @@ impl Crawler {
             let _cpu = self.cpu.acquire().await;
             tokio::task::block_in_place(|| -> Result<()> {
                 self.vocab.add_document(title, desc, &parsed.text);
+                self.dates.set(final_url.as_str(), parsed.published);
                 if self.cfg.semantic.semantic {
                     self.store.enqueue_embed(
                         final_url.as_str(),
@@ -1325,7 +1357,12 @@ impl crate::backup::Snapshot for Crawler {
             sem.vectors.save_copy(&dir.join("vectors"))?;
         }
         self.vocab.save();
-        for f in ["vocab.tsv", "hostrank.tsv", crate::settings::FILE] {
+        for f in [
+            "vocab.tsv",
+            "hostrank.tsv",
+            "pubdates.tsv",
+            crate::settings::FILE,
+        ] {
             let p = storage.data_dir.join(f);
             if p.exists() {
                 std::fs::copy(&p, dir.join(f))?;

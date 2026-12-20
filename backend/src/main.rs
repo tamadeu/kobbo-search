@@ -10,6 +10,7 @@ mod eval;
 mod index;
 mod monitor;
 mod parse;
+mod pubdate;
 mod query;
 mod rank;
 mod ratelimit;
@@ -399,7 +400,7 @@ impl backup::Snapshot for OfflineSnapshot {
                 }
             }
         }
-        for f in ["vocab.tsv", "hostrank.tsv", settings::FILE] {
+        for f in ["vocab.tsv", "hostrank.tsv", "pubdates.tsv", settings::FILE] {
             if st.data_dir.join(f).exists() {
                 std::fs::copy(st.data_dir.join(f), dir.join(f))?;
             }
@@ -456,6 +457,11 @@ fn open_search(storage: &config::StorageConfig) -> Result<index::SearchService> 
         std::sync::Arc::new(signals::Signals::default()),
         std::sync::Arc::new(std::sync::OnceLock::new()),
     )
+    .map(|s| {
+        s.with_dates(std::sync::Arc::new(pubdate::PubDates::load(
+            storage.pubdates_path(),
+        )))
+    })
 }
 
 async fn shutdown_signal() {

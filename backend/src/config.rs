@@ -184,6 +184,9 @@ impl StorageConfig {
     pub fn hostrank_path(&self) -> PathBuf {
         self.data_dir.join("hostrank.tsv")
     }
+    pub fn pubdates_path(&self) -> PathBuf {
+        self.data_dir.join("pubdates.tsv")
+    }
     pub fn warc_path(&self) -> PathBuf {
         self.data_dir.join("warc")
     }

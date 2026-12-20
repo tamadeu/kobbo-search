@@ -200,3 +200,11 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .title{font-size:18px}.snippet{font-size:14px;line-height:1.5}
   .pager{justify-content:flex-start}
 }
+
+/* filtro de período e data de publicação */
+.periods{display:flex;gap:6px;overflow-x:auto;padding:2px 2px 10px;scrollbar-width:none}
+.periods::-webkit-scrollbar{display:none}
+.period{flex:none;font-size:13px;padding:5px 12px;border-radius:999px;border:1px solid var(--line);color:var(--muted);text-decoration:none;background:var(--card)}
+.period:hover{color:var(--fg)}
+.period.on{background:var(--fg);border-color:var(--fg);color:var(--bg)}
+.snippet .pub{color:var(--muted)}

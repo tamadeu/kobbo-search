@@ -1,12 +1,21 @@
 <script lang="ts">
 	import type { SearchResponse } from '#lib/types';
-	import { fmtInt, hostBadge, searchHref, urlPath } from '#lib/format';
+	import { fmtInt, hostBadge, pubDate, searchHref, urlPath } from '#lib/format';
 	import { saveRecent } from '#lib/recent';
 	import Answer from './Answer.svelte';
 	import EntityPanel from './EntityPanel.svelte';
 	import Related from './Related.svelte';
 
-	let { search, q }: { search: SearchResponse; q: string } = $props();
+	let { search, q, when = '', ask = false }: { search: SearchResponse; q: string; when?: string; ask?: boolean } =
+		$props();
+	const PERIODS: [string, string][] = [
+		['', 'Qualquer data'],
+		['d', '24 horas'],
+		['s', 'Semana'],
+		['m', 'Mês'],
+		['a', 'Ano']
+	];
+	const periodHref = (w: string) => searchHref(q, { when: w || undefined, ia: ask ? 1 : undefined });
 
 	// guarda a busca nas recentes deste aparelho quando houve resultado
 	$effect(() => {
@@ -23,7 +32,7 @@
 	}
 	const secs = $derived((search.took_ms / 1000).toFixed(2).replace('.', ','));
 	const hasSide = $derived(!!search.entity || search.related.length > 0);
-	const pageHref = (n: number) => searchHref(q, { page: n });
+	const pageHref = (n: number) => searchHref(q, { page: n, when: when || undefined });
 </script>
 
 <div class="cols">
@@ -45,10 +54,15 @@
 			<h2 class="label">Na web</h2>
 			{#if search.total > 0}<span class="hint">Cerca de {fmtInt(search.total)} · {secs} s</span>{/if}
 		</div>
+		<nav class="periods" aria-label="Período">
+			{#each PERIODS as [w, label] (w)}
+				<a href={periodHref(w)} class={['period', { on: w === when }]} aria-current={w === when ? 'page' : undefined}>{label}</a>
+			{/each}
+		</nav>
 
 		{#if !search.hits.length}
 			<p class="card empty">
-				Nenhum resultado para <b>{search.query}</b>. Tente outras palavras ou menos termos.
+				Nenhum resultado para <b>{search.query}</b>{#if when}&nbsp;neste período{/if}. Tente outras palavras{#if when}, outro período{/if} ou menos termos.
 			</p>
 		{/if}
 
@@ -67,7 +81,9 @@
 					>
 					<span class="title">{hit.title || hit.url}</span>
 				</a>
-				<p class="snippet">{@html hit.snippet}</p>
+				<p class="snippet">
+					{#if hit.published}<span class="pub">{`${pubDate(hit.published)} — `}</span>{/if}{@html hit.snippet}
+				</p>
 			</article>
 		{/each}
 

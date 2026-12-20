@@ -37,7 +37,7 @@
 			</header>
 			<Dock q={data.q} ask={data.ask} {askEnabled} />
 			{#if data.search}
-				<Results search={data.search} q={data.q} />
+				<Results search={data.search} q={data.q} when={data.when} ask={data.ask} />
 			{:else}
 				<p class="card empty">{data.error}</p>
 			{/if}

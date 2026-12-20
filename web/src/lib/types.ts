@@ -4,6 +4,8 @@ export interface Hit {
 	title: string;
 	/** HTML com os termos em <b>, já escapado pelo backend */
 	snippet: string;
+	/** data de publicação (unix, segundos), quando a página informa */
+	published?: number | null;
 }
 
 export interface PanelPart {
