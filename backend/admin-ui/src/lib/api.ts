@@ -94,6 +94,8 @@ export type Stats = {
   frontier_total?: number
   frontier_ready?: number
   frontier_age_secs?: number
+  /** URLs por faixa de prioridade (0 = mais alta) */
+  frontier_buckets?: number[]
 }
 
 export type Config = {

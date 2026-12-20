@@ -11,6 +11,7 @@ mod index;
 mod lang;
 mod monitor;
 mod parse;
+mod priority;
 mod pubdate;
 mod quality;
 mod query;
@@ -176,7 +177,7 @@ async fn run(cli: Cli) -> Result<()> {
             let mut added = 0;
             for raw in &urls {
                 if let Some(u) = urlnorm::parse_and_normalize(raw) {
-                    added += store.enqueue_if_new(&u, 0)? as usize;
+                    added += store.enqueue_if_new(&u, 0, priority::TOP)? as usize;
                 }
             }
             println!("{added} de {} URLs adicionadas à fronteira", urls.len());
@@ -373,11 +374,14 @@ async fn run(cli: Cli) -> Result<()> {
             for (cf, n) in store.stats()? {
                 println!("{cf:<10} ~{n}");
             }
-            let (total, ready) = store.frontier_counts()?;
+            let c = store.frontier_counts()?;
             println!(
-                "\nfronteira: {total} URLs ({ready} prontas agora, {} agendadas)",
-                total - ready
+                "\nfronteira: {} URLs ({} prontas agora, {} agendadas)",
+                c.total,
+                c.ready,
+                c.total - c.ready
             );
+            println!("por faixa de prioridade (0 = mais alta): {:?}", c.buckets);
         }
     }
     Ok(())

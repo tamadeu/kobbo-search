@@ -197,7 +197,7 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         <StatCard
           title="Fronteira"
           value={s?.frontier_total == null ? "calculando…" : fmt(s.frontier_total)}
-          hint="URLs na fila"
+          hint={priorityHint(s?.frontier_buckets)}
           icon={Server}
           loading={loading}
         />
@@ -577,4 +577,11 @@ function BackupCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: bo
       </CardContent>
     </Card>
   )
+}
+
+/** Fila por prioridade: alta (faixas 0–2), média (3–4), baixa (5–7). */
+function priorityHint(b?: number[]) {
+  if (!b || b.length < 8) return "URLs na fila"
+  const sum = (from: number, to: number) => b.slice(from, to + 1).reduce((a, x) => a + x, 0)
+  return `alta ${fmt(sum(0, 2))} · média ${fmt(sum(3, 4))} · baixa ${fmt(sum(5, 7))}`
 }

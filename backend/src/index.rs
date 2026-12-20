@@ -267,7 +267,7 @@ pub struct SearchService {
     index: Index,
     reader: IndexReader,
     fields: Fields,
-    ranks: Arc<HostRanks>,
+    pub ranks: Arc<HostRanks>,
     pub semantic: Arc<OnceLock<Arc<Semantic>>>,
     pub vocab: Arc<Vocab>,
     pub signals: Arc<Signals>,

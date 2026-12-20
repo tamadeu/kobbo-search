@@ -306,6 +306,9 @@ fn stats_json(st: &AppState) -> serde_json::Value {
                 v["frontier_total"] = total.into();
                 v["frontier_ready"] = ready.into();
                 v["frontier_age_secs"] = age.into();
+                if let Some(b) = c.frontier_buckets() {
+                    v["frontier_buckets"] = json!(b);
+                }
             }
             v["mode"] = "crawl".into();
             v["entities"] = serde_json::to_value(st.entities.status()).unwrap_or_default();

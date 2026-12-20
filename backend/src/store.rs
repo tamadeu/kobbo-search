@@ -67,6 +67,13 @@ pub struct PageMeta {
     pub recrawl_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct FrontierCounts {
+    pub total: u64,
+    pub ready: u64,
+    pub buckets: [u64; BUCKETS],
+}
+
 pub struct FrontierItem {
     pub url: Url,
     pub depth: u8,
@@ -75,6 +82,12 @@ pub struct FrontierItem {
 }
 
 const SLOTTED: u8 = 0x80;
+/// Faixas de prioridade da fronteira (0 = mais alta: horário já reservado na agenda do host).
+pub const BUCKETS: usize = 8;
+/// Parte de cada busca na fronteira reservada a cada faixa quando há fila: as faixas baixas
+/// andam devagar, mas nunca param de vez. A sobra vai para as faixas mais altas.
+const BUCKET_SHARE: [f32; BUCKETS] = [1.0, 0.35, 0.22, 0.14, 0.1, 0.07, 0.05, 0.03];
+const META_FRONTIER_V2: &str = "frontier_v2";
 
 pub struct RobotsRecord {
     pub fetched_at_ms: u64,
@@ -151,22 +164,68 @@ impl Store {
 
         // seq começa no relógio em ns para não colidir com chaves de execuções anteriores
         let seq = AtomicU64::new(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64);
-        Ok(Self {
+        let store = Self {
             db,
             seq,
             enqueue_lock: Mutex::new(()),
-        })
+        };
+        store.migrate_frontier()?;
+        Ok(store)
     }
 
     fn cf(&self, name: &str) -> &rocksdb::ColumnFamily {
         self.db.cf_handle(name).expect("column family existe")
     }
 
-    fn frontier_key(&self, ready_at_ms: u64) -> [u8; 16] {
-        let mut k = [0u8; 16];
-        k[..8].copy_from_slice(&ready_at_ms.to_be_bytes());
-        k[8..].copy_from_slice(&self.seq.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    /// Chave da fronteira: [faixa de prioridade][pronta em (ms)][sequência]. Dentro de cada
+    /// faixa a ordem é por horário; `pop_ready` percorre as faixas da mais alta para a mais baixa.
+    fn frontier_key(&self, bucket: u8, ready_at_ms: u64) -> [u8; 17] {
+        let mut k = [0u8; 17];
+        k[0] = bucket.min(BUCKETS as u8 - 1);
+        k[1..9].copy_from_slice(&ready_at_ms.to_be_bytes());
+        k[9..].copy_from_slice(&self.seq.fetch_add(1, Ordering::Relaxed).to_be_bytes());
         k
+    }
+
+    /// Fronteira do formato antigo (só horário, 16 bytes) → faixas de prioridade. Roda uma
+    /// vez; a faixa sai da profundidade guardada.
+    fn migrate_frontier(&self) -> Result<()> {
+        if self.get_meta(META_FRONTIER_V2)?.is_some() {
+            return Ok(());
+        }
+        let cf = self.cf(CF_FRONTIER);
+        let mut batch = WriteBatch::default();
+        let mut moved = 0u64;
+        for entry in self.db.iterator_cf(cf, IteratorMode::Start) {
+            let (k, v) = entry?;
+            if k.len() != 16 || v.is_empty() {
+                continue;
+            }
+            let ready_at = u64::from_be_bytes(k[..8].try_into()?);
+            let depth = v[0] & !SLOTTED;
+            let bucket = if v[0] & SLOTTED != 0 {
+                0
+            } else {
+                crate::priority::bucket_for_depth(depth)
+            };
+            batch.delete_cf(cf, &k);
+            batch.put_cf(cf, self.frontier_key(bucket, ready_at), &v);
+            moved += 1;
+            if batch.len() >= 20_000 {
+                self.db.write(std::mem::take(&mut batch))?;
+            }
+        }
+        if !batch.is_empty() {
+            self.db.write(batch)?;
+        }
+        self.put_meta(META_FRONTIER_V2, b"1")?;
+        if moved > 0 {
+            tracing::info!(
+                urls = moved,
+                "fronteira convertida para faixas de prioridade"
+            );
+        }
+        Ok(())
     }
 
     fn frontier_value(url: &Url, depth: u8, slotted: bool) -> Vec<u8> {
@@ -177,7 +236,7 @@ impl Store {
     }
 
     /// Coloca a URL na fronteira se ela nunca foi vista. Retorna true se entrou.
-    pub fn enqueue_if_new(&self, url: &Url, depth: u8) -> Result<bool> {
+    pub fn enqueue_if_new(&self, url: &Url, depth: u8, bucket: u8) -> Result<bool> {
         let key = url_key(url);
         let _guard = self.enqueue_lock.lock().unwrap();
         if self.db.get_pinned_cf(self.cf(CF_SEEN), key)?.is_some() {
@@ -187,7 +246,7 @@ impl Store {
         batch.put_cf(self.cf(CF_SEEN), key, []);
         batch.put_cf(
             self.cf(CF_FRONTIER),
-            self.frontier_key(now_ms()),
+            self.frontier_key(bucket, now_ms()),
             Self::frontier_value(url, depth, false),
         );
         self.db.write(batch)?;
@@ -201,41 +260,82 @@ impl Store {
     }
 
     /// Devolve uma URL à fronteira para `ready_at_ms`. `slotted` indica que o horário
-    /// já foi reservado na agenda do host (politeness); recrawls usam `false`.
-    pub fn reschedule(&self, url: &Url, depth: u8, ready_at_ms: u64, slotted: bool) -> Result<()> {
+    /// já foi reservado na agenda do host (politeness; vai para a faixa 0); recrawls usam
+    /// `false` e a faixa que receberem.
+    pub fn reschedule(
+        &self,
+        url: &Url,
+        depth: u8,
+        ready_at_ms: u64,
+        slotted: bool,
+        bucket: u8,
+    ) -> Result<()> {
+        let bucket = if slotted { 0 } else { bucket.max(1) };
         self.db.put_cf(
             self.cf(CF_FRONTIER),
-            self.frontier_key(ready_at_ms),
+            self.frontier_key(bucket, ready_at_ms),
             Self::frontier_value(url, depth, slotted),
         )?;
         Ok(())
     }
 
-    /// Retira da fronteira até `limit` URLs que já podem ser buscadas.
+    /// Retira da fronteira até `limit` URLs que já podem ser buscadas, das faixas mais altas
+    /// para as mais baixas. Primeiro cada faixa leva sua parte (`BUCKET_SHARE`), depois a sobra
+    /// vai em ordem de prioridade.
     pub fn pop_ready(&self, limit: usize) -> Result<Vec<FrontierItem>> {
         let now = now_ms();
         let cf = self.cf(CF_FRONTIER);
         let mut out = Vec::new();
         let mut batch = WriteBatch::default();
-        for entry in self.db.iterator_cf(cf, IteratorMode::Start) {
-            let (k, v) = entry?;
-            let ready_at = u64::from_be_bytes(k[..8].try_into()?);
-            if ready_at > now || out.len() >= limit {
-                break;
-            }
-            batch.delete_cf(cf, &k);
-            if v.is_empty() {
-                continue;
-            }
-            if let Some(url) = std::str::from_utf8(&v[1..])
-                .ok()
-                .and_then(|s| Url::parse(s).ok())
-            {
-                out.push(FrontierItem {
-                    url,
-                    depth: v[0] & !SLOTTED,
-                    slotted: v[0] & SLOTTED != 0,
-                });
+        let mut taken = [0usize; BUCKETS];
+        for pass in 0..2 {
+            for b in 0..BUCKETS {
+                if out.len() >= limit {
+                    break;
+                }
+                let cap = if pass == 0 {
+                    ((limit as f32 * BUCKET_SHARE[b]).ceil() as usize).max(1)
+                } else {
+                    limit
+                };
+                let mut seen = 0usize;
+                let iter = self.db.iterator_cf(
+                    cf,
+                    IteratorMode::From(&[b as u8], rocksdb::Direction::Forward),
+                );
+                for entry in iter {
+                    let (k, v) = entry?;
+                    if k.len() != 17 || k[0] != b as u8 {
+                        break;
+                    }
+                    let ready_at = u64::from_be_bytes(k[1..9].try_into()?);
+                    if ready_at > now {
+                        break;
+                    }
+                    seen += 1;
+                    // na segunda volta, pula o que a primeira já levou desta faixa
+                    if seen <= taken[b] {
+                        continue;
+                    }
+                    if taken[b] >= cap || out.len() >= limit {
+                        break;
+                    }
+                    batch.delete_cf(cf, &k);
+                    taken[b] += 1;
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if let Some(url) = std::str::from_utf8(&v[1..])
+                        .ok()
+                        .and_then(|s| Url::parse(s).ok())
+                    {
+                        out.push(FrontierItem {
+                            url,
+                            depth: v[0] & !SLOTTED,
+                            slotted: v[0] & SLOTTED != 0,
+                        });
+                    }
+                }
             }
         }
         if !batch.is_empty() {
@@ -417,21 +517,25 @@ impl Store {
             .collect()
     }
 
-    /// Contagem exata da fronteira: (total, prontas agora). Varre a CF inteira.
-    pub fn frontier_counts(&self) -> Result<(u64, u64)> {
+    /// Contagem exata da fronteira: total, prontas agora e total por faixa. Varre a CF inteira.
+    pub fn frontier_counts(&self) -> Result<FrontierCounts> {
         let now = now_ms();
-        let (mut total, mut ready) = (0u64, 0u64);
+        let mut c = FrontierCounts::default();
         for entry in self
             .db
             .iterator_cf(self.cf(CF_FRONTIER), IteratorMode::Start)
         {
             let (k, _) = entry?;
-            total += 1;
-            if u64::from_be_bytes(k[..8].try_into()?) <= now {
-                ready += 1;
+            if k.len() != 17 {
+                continue;
+            }
+            c.total += 1;
+            c.buckets[(k[0] as usize).min(BUCKETS - 1)] += 1;
+            if u64::from_be_bytes(k[1..9].try_into()?) <= now {
+                c.ready += 1;
             }
         }
-        Ok((total, ready))
+        Ok(c)
     }
 
     /// Checkpoint consistente do banco em `dir` (hardlinks na mesma partição).
@@ -458,8 +562,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
         let a = Url::parse("https://a.com.br/").unwrap();
-        assert!(s.enqueue_if_new(&a, 0).unwrap());
-        assert!(!s.enqueue_if_new(&a, 0).unwrap());
+        assert!(s.enqueue_if_new(&a, 0, 1).unwrap());
+        assert!(!s.enqueue_if_new(&a, 0, 1).unwrap());
 
         let items = s.pop_ready(10).unwrap();
         assert_eq!(items.len(), 1);
@@ -468,13 +572,70 @@ mod tests {
 
         assert!(!items[0].slotted);
 
-        s.reschedule(&a, 1, now_ms() + 60_000, true).unwrap();
+        s.reschedule(&a, 1, now_ms() + 60_000, true, 5).unwrap();
         assert!(s.pop_ready(10).unwrap().is_empty(), "ainda não está pronta");
 
-        s.reschedule(&a, 3, now_ms(), true).unwrap();
+        s.reschedule(&a, 3, now_ms(), true, 5).unwrap();
         let items = s.pop_ready(10).unwrap();
         assert!(items[0].slotted);
         assert_eq!(items[0].depth, 3);
+    }
+
+    #[test]
+    fn priority_buckets_and_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let u = |b: u8, i: usize| Url::parse(&format!("https://b{b}.com.br/{i}")).unwrap();
+        // 50 URLs na faixa 7 entram antes de 50 na faixa 1
+        for i in 0..50 {
+            s.enqueue_if_new(&u(7, i), 2, 7).unwrap();
+        }
+        for i in 0..50 {
+            s.enqueue_if_new(&u(1, i), 2, 1).unwrap();
+        }
+        let c = s.frontier_counts().unwrap();
+        assert_eq!((c.total, c.buckets[1], c.buckets[7]), (100, 50, 50));
+        let got = s.pop_ready(20).unwrap();
+        assert_eq!(got.len(), 20);
+        let low = got
+            .iter()
+            .filter(|i| i.url.host_str() == Some("b7.com.br"))
+            .count();
+        // a faixa baixa leva só a parte dela (3% de 20 → 1), a alta leva o resto
+        assert_eq!(low, 1, "{low}");
+        // nada é perdido: o resto continua lá
+        assert_eq!(s.frontier_counts().unwrap().total, 80);
+        let mut all = got.len();
+        loop {
+            let g = s.pop_ready(64).unwrap();
+            if g.is_empty() {
+                break;
+            }
+            all += g.len();
+        }
+        assert_eq!(all, 100);
+    }
+
+    #[test]
+    fn migrates_old_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(dir.path()).unwrap();
+            // grava no formato antigo e apaga a marca da conversão
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&now_ms().to_be_bytes());
+            k[8..].copy_from_slice(&7u64.to_be_bytes());
+            let a = Url::parse("https://velha.com.br/").unwrap();
+            s.db.put_cf(s.cf(CF_FRONTIER), k, Store::frontier_value(&a, 1, false))
+                .unwrap();
+            s.db.delete_cf(s.cf(CF_META), META_FRONTIER_V2).unwrap();
+        }
+        let s = Store::open(dir.path()).unwrap();
+        let c = s.frontier_counts().unwrap();
+        assert_eq!(c.total, 1);
+        let got = s.pop_ready(5).unwrap();
+        assert_eq!(got[0].url.as_str(), "https://velha.com.br/");
+        assert_eq!(got[0].depth, 1);
     }
 
     #[test]

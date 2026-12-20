@@ -226,6 +226,26 @@ kobbo-search entities import ./amostra.json.gz       # importação única (arqu
 kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
 ```
 
+## Prioridade na fronteira do crawler
+
+A fila do crawler tem 8 faixas (`backend/src/priority.rs`, `store.rs`). A faixa 0 é das URLs
+que já têm horário reservado na agenda do site (cortesia entre requisições). As faixas 1 a 7
+recebem as URLs descobertas, por uma nota feita na hora em que o link aparece:
+
+- **Profundidade:** perto da semente vale mais.
+- **Página de origem:** nota de qualidade e se está em português.
+- **Site de destino:** domínio `.br`, HostRank; site ainda sem rank ganha um empurrão leve,
+  para descobrir sites novos.
+- **Formato da URL:** página inicial e URLs curtas e limpas sobem. Tag, categoria, autor,
+  busca, feed, carrinho, paginação funda (`/page/40`), filtros e ordenação (`?cor=…&sort=…`)
+  e muitos parâmetros descem.
+
+Recrawls entram pela qualidade da página e pela frequência com que ela muda. Quando há fila,
+cada faixa tem uma parte garantida de cada leva (35% para a faixa 1 … 3% para a 7). As baixas
+andam devagar, mas não param; a sobra vai para as mais altas. A fila do formato antigo é
+convertida uma vez, no primeiro start. O painel mostra a fila dividida em alta/média/baixa,
+e `kobbo-search stats` mostra as 8 faixas.
+
 ## Qualidade da página
 
 Cada página ganha uma nota de 0 a 1 ao ser indexada (`backend/src/quality.rs`), que multiplica

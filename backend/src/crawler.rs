@@ -46,7 +46,7 @@ pub struct Crawler {
     recent: Mutex<VecDeque<RecentFetch>>,
     blocked: RwLock<HashSet<String>>,
     /// Contagem da fronteira calculada em segundo plano (total, prontas, quando)
-    frontier_cache: RwLock<Option<(u64, u64, Instant)>>,
+    frontier_cache: RwLock<Option<(crate::store::FrontierCounts, Instant)>>,
     rank_running: AtomicBool,
     pub semantic: Arc<OnceLock<Arc<Semantic>>>,
     semantic_status: RwLock<String>,
@@ -277,6 +277,13 @@ impl Crawler {
                 Err(e) => set_status(&format!("erro: {e}")),
             }
         });
+    }
+
+    /// Bônus de HostRank de um site (`None` se o rank ainda não o conhece).
+    fn host_boost(&self, host: &str) -> Option<f32> {
+        let s = self.search.get()?;
+        let (norm, boost) = s.ranks.boost(host);
+        (norm > 0.0).then_some(boost)
     }
 
     pub fn rerank_status(&self) -> String {
@@ -575,7 +582,12 @@ impl Crawler {
         self.frontier_cache
             .read()
             .unwrap()
-            .map(|(t, r, at)| (t, r, at.elapsed().as_secs()))
+            .map(|(c, at)| (c.total, c.ready, at.elapsed().as_secs()))
+    }
+
+    /// URLs por faixa de prioridade na última contagem.
+    pub fn frontier_buckets(&self) -> Option<[u64; crate::store::BUCKETS]> {
+        self.frontier_cache.read().unwrap().map(|(c, _)| c.buckets)
     }
 
     /// Recalcula a contagem da fronteira a cada minuto, fora das requisições HTTP.
@@ -587,8 +599,9 @@ impl Crawler {
                 let started = Instant::now();
                 let res = tokio::task::spawn_blocking(move || me2.store.frontier_counts()).await;
                 match res {
-                    Ok(Ok((total, ready))) => {
-                        *me.frontier_cache.write().unwrap() = Some((total, ready, Instant::now()));
+                    Ok(Ok(c)) => {
+                        let total = c.total;
+                        *me.frontier_cache.write().unwrap() = Some((c, Instant::now()));
                         let took = started.elapsed();
                         if took > Duration::from_secs(5) {
                             info!(
@@ -706,7 +719,7 @@ impl Crawler {
         let mut added = 0;
         for raw in urls {
             match urlnorm::parse_and_normalize(raw) {
-                Some(u) if self.store.enqueue_if_new(&u, 0)? => added += 1,
+                Some(u) if self.store.enqueue_if_new(&u, 0, crate::priority::TOP)? => added += 1,
                 Some(_) => {}
                 None => warn!(raw, "semente inválida"),
             }
@@ -1030,7 +1043,8 @@ impl Crawler {
                 if !item.slotted {
                     let slot = self.reserve_slot(&host, self.cfg.per_host_delay_ms);
                     if slot > now_ms() {
-                        self.store.reschedule(&item.url, item.depth, slot, true)?;
+                        self.store
+                            .reschedule(&item.url, item.depth, slot, true, 0)?;
                         continue;
                     }
                 }
@@ -1230,12 +1244,30 @@ impl Crawler {
         // links → fronteira e grafo
         let next_depth = item.depth.saturating_add(1);
         let src_host = final_url.host_str().unwrap_or_default().to_owned();
+        let src = crate::priority::Source {
+            quality: Some(parsed.quality),
+            home_lang: parsed
+                .lang
+                .as_deref()
+                .map(|l| crate::lang::base(l) == crate::lang::HOME_LANG),
+        };
+        let mut boosts: HashMap<String, Option<f32>> = HashMap::new();
         for link in &parsed.links {
             if next_depth <= self.cfg.max_depth
                 && urlnorm::host_allowed(link, &self.cfg.allowed_host_suffixes)
                 && !self.is_blocked(link.host_str().unwrap_or_default())
             {
-                self.store.enqueue_if_new(link, next_depth)?;
+                let host = link.host_str().unwrap_or_default();
+                let boost = match boosts.get(host) {
+                    Some(b) => *b,
+                    None => {
+                        let b = self.host_boost(host);
+                        boosts.insert(host.to_owned(), b);
+                        b
+                    }
+                };
+                let bucket = crate::priority::bucket(link, next_depth, src, boost);
+                self.store.enqueue_if_new(link, next_depth, bucket)?;
             }
             if self.ch.enabled() {
                 self.ch.send(Row::Link(LinkRow {
@@ -1253,7 +1285,13 @@ impl Crawler {
         if let Some(canon) = &parsed.canonical {
             if *canon != final_url && canon.host_str() == final_url.host_str() {
                 skip_reason = Some("canonical aponta para outra URL");
-                self.store.enqueue_if_new(canon, item.depth)?;
+                let bucket = crate::priority::bucket(
+                    canon,
+                    item.depth,
+                    src,
+                    self.host_boost(canon.host_str().unwrap_or_default()),
+                );
+                self.store.enqueue_if_new(canon, item.depth, bucket)?;
             }
         }
 
@@ -1320,8 +1358,14 @@ impl Crawler {
         // recrawl adaptativo: mudou → volta mais cedo; igual → espaça
         let recrawl_secs = self.next_recrawl_secs(prev.as_ref(), content_hash, status.as_u16());
         if let Some(secs) = recrawl_secs {
-            self.store
-                .reschedule(&final_url, item.depth, now_ms() + secs * 1000, false)?;
+            let bucket = crate::priority::recrawl_bucket(Some(parsed.quality), should_index, secs);
+            self.store.reschedule(
+                &final_url,
+                item.depth,
+                now_ms() + secs * 1000,
+                false,
+                bucket,
+            )?;
         }
 
         self.store.put_page(
@@ -1423,7 +1467,13 @@ impl Crawler {
                 if u.host_str() != Some(host.as_str()) {
                     continue;
                 }
-                if self.store.enqueue_if_new(&u, 1).unwrap_or(false) {
+                let bucket = crate::priority::bucket(
+                    &u,
+                    1,
+                    crate::priority::Source::default(),
+                    self.host_boost(host.as_str()),
+                );
+                if self.store.enqueue_if_new(&u, 1, bucket).unwrap_or(false) {
                     accepted += 1;
                     if accepted >= self.cfg.sitemap_max_urls {
                         break;
