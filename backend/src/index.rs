@@ -179,6 +179,8 @@ pub struct Hit {
     pub semantic: Option<f32>,
     /// data de publicação (unix), quando a página informa
     pub published: Option<i64>,
+    /// nota de qualidade da página (0 a 1), quando já calculada
+    pub quality: Option<f32>,
     pub host_rank: f32,
     pub click_boost: f32,
     /// Multiplicador de relevância textual (palavra exata, domínio, título)
@@ -265,6 +267,7 @@ pub struct SearchService {
     pub signals: Arc<Signals>,
     pub dates: Arc<crate::pubdate::PubDates>,
     pub synonyms: Arc<crate::synonyms::Synonyms>,
+    pub quality: Arc<crate::quality::QualityIndex>,
 }
 
 struct Candidate {
@@ -301,6 +304,7 @@ impl SearchService {
             signals,
             dates: Arc::new(crate::pubdate::PubDates::empty()),
             synonyms: Arc::new(crate::synonyms::Synonyms::empty()),
+            quality: Arc::new(crate::quality::QualityIndex::empty()),
         })
     }
 
@@ -318,6 +322,12 @@ impl SearchService {
     }
 
     /// Similaridade mínima da semântica agora (`None` sem busca semântica carregada).
+    /// Notas de qualidade das páginas (o crawler atualiza).
+    pub fn with_quality(mut self, q: Arc<crate::quality::QualityIndex>) -> Self {
+        self.quality = q;
+        self
+    }
+
     /// Sinônimos editados no admin.
     pub fn with_synonyms(mut self, s: Arc<crate::synonyms::Synonyms>) -> Self {
         self.synonyms = s;
@@ -588,6 +598,8 @@ impl SearchService {
                     continue;
                 }
             }
+            let page_quality = self.quality.get(&url);
+            let quality_factor = crate::quality::rank_factor(page_quality);
             let fresh = if news {
                 crate::pubdate::freshness_boost(published, now)
             } else {
@@ -609,7 +621,8 @@ impl SearchService {
                 + c.sem_rank
                     .map(|r| SEMANTIC_WEIGHT / (RRF_K + r as f32 + 1.0))
                     .unwrap_or(0.0);
-            let score = rrf * 1000.0 * host_boost * click_boost * relevance.factor * fresh;
+            let score =
+                rrf * 1000.0 * host_boost * click_boost * relevance.factor * fresh * quality_factor;
             scored.push((
                 score,
                 c,
@@ -619,7 +632,7 @@ impl SearchService {
                 host_rank,
                 click_boost,
                 relevance,
-                published,
+                (published, page_quality),
             ));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -637,8 +650,17 @@ impl SearchService {
             }
             None => None,
         };
-        for (score, c, doc, url, host, host_rank, click_boost, relevance, published) in
-            scored.into_iter().skip(offset).take(limit)
+        for (
+            score,
+            c,
+            doc,
+            url,
+            host,
+            host_rank,
+            click_boost,
+            relevance,
+            (published, page_quality),
+        ) in scored.into_iter().skip(offset).take(limit)
         {
             // só da semântica: o trecho que aproximou a página da busca
             let chunk_snippet = (c.bm25_rank.is_none())
@@ -670,6 +692,7 @@ impl SearchService {
                 click_boost,
                 relevance: relevance.factor,
                 published,
+                quality: page_quality,
             });
         }
         Ok(res)

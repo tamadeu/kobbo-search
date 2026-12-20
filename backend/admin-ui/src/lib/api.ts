@@ -133,6 +133,8 @@ export type Hit = {
   semantic: number | null
   host_rank: number
   click_boost: number
+  quality?: number | null
+  published?: number | null
 }
 
 export type SearchResults = {

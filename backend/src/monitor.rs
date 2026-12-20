@@ -572,6 +572,19 @@ impl Monitor {
                 "gauge",
                 s.vectors as f64,
             );
+            let h = st.search.quality.histogram();
+            g(
+                "kobbo_quality_low_pages",
+                "Páginas com nota de qualidade abaixo de 0,4",
+                "gauge",
+                h[0] as f64,
+            );
+            g(
+                "kobbo_quality_scored_pages",
+                "Páginas com nota de qualidade",
+                "gauge",
+                h.iter().sum::<usize>() as f64,
+            );
             if let Some(sem) = st.search.semantic.get() {
                 g(
                     "kobbo_semantic_hubs",

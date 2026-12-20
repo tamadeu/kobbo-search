@@ -226,6 +226,26 @@ kobbo-search entities import ./amostra.json.gz       # importação única (arqu
 kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
 ```
 
+## Qualidade da página
+
+Cada página ganha uma nota de 0 a 1 ao ser indexada (`backend/src/quality.rs`), que multiplica
+o score de 0,6× (nota 0) a 1,1× (nota 1). Descontos:
+
+| Sinal | Desconto |
+|---|---|
+| Conteúdo muito curto (< 80 palavras) / curto (< 200) — não vale para a página inicial | 0,35 / 0,12 |
+| Conteúdo principal < 15% do texto da página (quase só menu e rodapé) | 0,15 |
+| 12+ anúncios e mais de 6 por 100 palavras | 0,3 |
+| Repetição de palavra-chave (uma palavra > 15% do texto) | 0,45 |
+| Vocabulário repetitivo (texto longo com < 20% de palavras distintas) | 0,2 |
+| Sem título | 0,1 |
+
+Calibrada nas páginas de teste do Readability: matérias de veículos reais ficam entre 0,88 e 1
+(portais grandes têm muitos anúncios, mas também muito texto). As notas ficam em
+`$DATA_DIR/quality.tsv` (entra no backup); na primeira execução, as páginas já indexadas ganham
+uma nota provisória pelo texto guardado, e a completa vem quando o crawler volta a elas.
+A nota aparece em Admin → Depurar; `/metrics` tem `kobbo_quality_low_pages`.
+
 ## Sinônimos
 
 Em **Admin → Sinônimos** ficam grupos de termos equivalentes ("celular, smartphone",

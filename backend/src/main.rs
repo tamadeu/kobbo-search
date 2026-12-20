@@ -11,6 +11,7 @@ mod index;
 mod monitor;
 mod parse;
 mod pubdate;
+mod quality;
 mod query;
 mod rank;
 mod ratelimit;
@@ -405,6 +406,7 @@ impl backup::Snapshot for OfflineSnapshot {
             "vocab.tsv",
             "hostrank.tsv",
             "pubdates.tsv",
+            "quality.tsv",
             "synonyms.json",
             settings::FILE,
         ] {
@@ -470,6 +472,9 @@ fn open_search(storage: &config::StorageConfig) -> Result<index::SearchService> 
         )))
         .with_synonyms(std::sync::Arc::new(synonyms::Synonyms::load(
             storage.synonyms_path(),
+        )))
+        .with_quality(std::sync::Arc::new(quality::QualityIndex::load(
+            storage.quality_path(),
         )))
     })
 }

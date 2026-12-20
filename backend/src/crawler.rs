@@ -52,6 +52,7 @@ pub struct Crawler {
     semantic_status: RwLock<String>,
     pub vocab: Arc<Vocab>,
     pub dates: Arc<crate::pubdate::PubDates>,
+    pub quality: Arc<crate::quality::QualityIndex>,
     pub signals: Arc<Signals>,
     embedded: AtomicU64,
     search: OnceLock<Arc<SearchService>>,
@@ -180,6 +181,7 @@ impl Crawler {
         let s3 = crate::s3::client(&cfg.s3).unwrap_or(None);
         let vocab_path = cfg.storage.vocab_path();
         let dates_path = cfg.storage.pubdates_path();
+        let quality_path = cfg.storage.quality_path();
         let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
         let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
         if paused {
@@ -215,6 +217,7 @@ impl Crawler {
             }),
             vocab: Arc::new(Vocab::load(vocab_path)),
             dates: Arc::new(crate::pubdate::PubDates::load(dates_path)),
+            quality: Arc::new(crate::quality::QualityIndex::load(quality_path)),
             signals: Arc::new(Signals::default()),
             embedded: AtomicU64::new(0),
             search: OnceLock::new(),
@@ -380,6 +383,7 @@ impl Crawler {
     fn save_side_indexes(&self) {
         self.vocab.save();
         self.dates.save();
+        self.quality.save();
         if let Some(s) = self.semantic.get() {
             match s.vectors.save() {
                 Ok(true) => debug!(vetores = s.vectors.len(), "índice vetorial gravado"),
@@ -702,11 +706,41 @@ impl Crawler {
                 self.semantic.clone(),
             )?
             .with_dates(self.dates.clone())
+            .with_quality(self.quality.clone())
             .with_synonyms(Arc::new(crate::synonyms::Synonyms::load(
                 self.cfg.storage.synonyms_path(),
             ))),
         );
         let _ = self.search.set(svc.clone());
+
+        // notas vazias com índice cheio (1ª execução desta versão): nota provisória pelo texto
+        // guardado (curto, repetitivo, sem título); a completa vem quando o crawler volta
+        if self.quality.len() == 0 && svc.num_docs() > 0 {
+            let (qi, s2) = (self.quality.clone(), svc.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::lower_priority();
+                let n = s2.for_each_doc(|url, title, _, body| {
+                    let (words, top_word_share, unique_ratio) = crate::quality::word_stats(body);
+                    let path = url::Url::parse(url)
+                        .map(|u| u.path().trim_end_matches('/').to_owned())
+                        .unwrap_or_default();
+                    let f = crate::quality::Features {
+                        has_title: !title.trim().is_empty(),
+                        is_home: path.is_empty(),
+                        words,
+                        top_word_share,
+                        unique_ratio,
+                        ..Default::default()
+                    };
+                    qi.set(url, crate::quality::score(&f).0);
+                });
+                qi.save();
+                info!(
+                    paginas = n.unwrap_or(0),
+                    "notas de qualidade provisórias calculadas"
+                );
+            });
+        }
 
         // datas vazias com índice cheio (1ª execução desta versão): as que estão na URL já valem;
         // as dos metadados chegam quando o crawler volta a cada página
@@ -1165,6 +1199,7 @@ impl Crawler {
             tokio::task::block_in_place(|| -> Result<()> {
                 self.vocab.add_document(title, desc, &parsed.text);
                 self.dates.set(final_url.as_str(), parsed.published);
+                self.quality.set(final_url.as_str(), parsed.quality);
                 if self.cfg.semantic.semantic {
                     self.store.enqueue_embed(
                         final_url.as_str(),
@@ -1364,6 +1399,7 @@ impl crate::backup::Snapshot for Crawler {
             "vocab.tsv",
             "hostrank.tsv",
             "pubdates.tsv",
+            "quality.tsv",
             "synonyms.json",
             crate::settings::FILE,
         ] {

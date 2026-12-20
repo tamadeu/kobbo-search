@@ -187,6 +187,9 @@ impl StorageConfig {
     pub fn pubdates_path(&self) -> PathBuf {
         self.data_dir.join("pubdates.tsv")
     }
+    pub fn quality_path(&self) -> PathBuf {
+        self.data_dir.join("quality.tsv")
+    }
     pub fn synonyms_path(&self) -> PathBuf {
         self.data_dir.join("synonyms.json")
     }

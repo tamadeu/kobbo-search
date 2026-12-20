@@ -90,6 +90,9 @@ pub struct ParsedPage {
     pub soft_error: bool,
     /// Data de publicação (unix), dos metadados, JSON-LD, `<time>` ou da URL
     pub published: Option<i64>,
+    /// Nota de qualidade (0 a 1) e os motivos dos descontos
+    pub quality: f32,
+    pub quality_reasons: Vec<&'static str>,
 }
 
 fn clean(s: &str) -> String {
@@ -180,11 +183,13 @@ pub fn parse_html(page_url: &Url, html: &str) -> ParsedPage {
     // conteúdo principal (sem menu, cabeçalho, rodapé, barras laterais...); se sobrar quase
     // nada (página inicial só de links, por exemplo), vale o texto completo
     let main = extract_main(root, &doc);
-    let text = if main.chars().count() >= MAIN_MIN_CHARS {
+    let mut full = String::new();
+    collect_text(root, &mut full);
+    let full_chars = clean(&full).chars().count();
+    let main_chars = main.chars().count();
+    let text = if main_chars >= MAIN_MIN_CHARS {
         main
     } else {
-        let mut full = String::new();
-        collect_text(root, &mut full);
         full
     };
     // páginas de erro e de diagnóstico costumam mostrar o user agent de quem acessou;
@@ -198,6 +203,22 @@ pub fn parse_html(page_url: &Url, html: &str) -> ParsedPage {
         out.text.truncate(cut);
     }
     out.soft_error = looks_like_error_page(out.title.as_deref(), &out.text);
+
+    let (words, top_word_share, unique_ratio) = crate::quality::word_stats(&out.text);
+    let path = page_url.path().trim_end_matches('/');
+    let features = crate::quality::Features {
+        has_title: out.title.is_some(),
+        main_chars,
+        full_chars,
+        ads: crate::quality::count_ads(&doc),
+        is_home: path.is_empty()
+            || path.eq_ignore_ascii_case("/index.html")
+            || path.eq_ignore_ascii_case("/index.php"),
+        words,
+        top_word_share,
+        unique_ratio,
+    };
+    (out.quality, out.quality_reasons) = crate::quality::score(&features);
     out
 }
 

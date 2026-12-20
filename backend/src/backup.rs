@@ -208,13 +208,14 @@ async fn prune(store: &Store, keep: usize) -> Result<usize> {
 }
 
 /// Pastas/arquivos do DATA_DIR que um restore substitui.
-const RESTORED: [&str; 8] = [
+const RESTORED: [&str; 9] = [
     "rocksdb",
     "index-v2",
     "vectors",
     "vocab.tsv",
     "hostrank.tsv",
     "pubdates.tsv",
+    "quality.tsv",
     "synonyms.json",
     crate::settings::FILE,
 ];
