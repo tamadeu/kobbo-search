@@ -39,6 +39,8 @@ pub struct Crawler {
     indexed: AtomicU64,
     errors: AtomicU64,
     stop: AtomicBool,
+    /// semente pelo Common Crawl (status e cancelamento)
+    pub cc: Arc<crate::commoncrawl::CommonCrawl>,
     paused: AtomicBool,
     in_flight: AtomicU64,
     started: Instant,
@@ -219,6 +221,7 @@ impl Crawler {
         let robots = RobotsCache::new(cfg.robots_agent.clone());
         let semantic_on = cfg.semantic.semantic;
         let rerank_on = cfg.semantic.rerank;
+        let cc = Arc::new(crate::commoncrawl::CommonCrawl::new(&cfg.storage.data_dir));
         let s3 = crate::s3::client(&cfg.s3).unwrap_or(None);
         let vocab_path = cfg.storage.vocab_path();
         let dates_path = cfg.storage.pubdates_path();
@@ -243,6 +246,7 @@ impl Crawler {
             indexed: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             stop: AtomicBool::new(false),
+            cc,
             paused: AtomicBool::new(paused),
             in_flight: AtomicU64::new(0),
             started: Instant::now(),
@@ -777,6 +781,44 @@ impl Crawler {
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn user_agent(&self) -> &str {
+        &self.cfg.user_agent
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Domínio vindo do Common Crawl que pode entrar: sufixo aceito, dentro do escopo, não
+    /// bloqueado.
+    pub fn seed_host_ok(&self, host: &str) -> bool {
+        let suffix_ok = self
+            .cfg
+            .commoncrawl_suffixes
+            .iter()
+            .filter(|s| !s.is_empty())
+            .any(|s| {
+                let s = s.trim().trim_start_matches('.');
+                host == s || host.ends_with(&format!(".{s}"))
+            });
+        if !suffix_ok || self.is_blocked(host) {
+            return false;
+        }
+        url::Url::parse(&format!("https://{host}/"))
+            .is_ok_and(|u| urlnorm::host_allowed(&u, &self.cfg.allowed_host_suffixes))
+    }
+
+    /// Página inicial de um domínio do Common Crawl na fila (com os limites por site).
+    pub fn seed_from_commoncrawl(&self, host: &str, bucket: u8) -> Result<crate::store::Enqueued> {
+        let Some(u) = urlnorm::parse_and_normalize(&format!("https://{host}/")) else {
+            return Ok(crate::store::Enqueued::Rejected(crate::trap::Reject::Trap(
+                "URL inválida",
+            )));
+        };
+        self.store
+            .enqueue_checked(&u, 0, bucket, &self.limits(), 0.0)
     }
 
     pub fn seed(&self, urls: &[String]) -> Result<usize> {

@@ -312,6 +312,7 @@ fn stats_json(st: &AppState) -> serde_json::Value {
                 }
             }
             v["mode"] = "crawl".into();
+            v["commoncrawl"] = serde_json::to_value(c.cc.status()).unwrap_or_default();
             v["entities"] = serde_json::to_value(st.entities.status()).unwrap_or_default();
             v["alerts"] = serde_json::to_value(st.monitor.view()).unwrap_or_default();
             v
@@ -539,6 +540,26 @@ fn run_action(c: &Arc<Crawler>, b: &ActionBody) -> anyhow::Result<String> {
             anyhow::ensure!(!urls.is_empty(), "Informe ao menos uma URL");
             let n = c.seed(&urls)?;
             format!("{n} de {} URLs novas na fronteira.", urls.len())
+        }
+        "commoncrawl" => {
+            // texto: limite de domínios e, opcionalmente, a versão do grafo ("200000 cc-main-…")
+            let mut parts = b.text.split_whitespace();
+            let limit = parts
+                .next()
+                .and_then(|n| n.replace(['.', '_'], "").parse::<u64>().ok())
+                .unwrap_or(200_000);
+            let release = parts.next().map(str::to_owned);
+            if c.cc.spawn(c.clone(), limit, release) {
+                format!(
+                    "Semente do Common Crawl iniciada: até {limit} domínios. O andamento aparece no painel."
+                )
+            } else {
+                anyhow::bail!("Já existe uma semente do Common Crawl em andamento.")
+            }
+        }
+        "commoncrawl_cancel" => {
+            c.cc.cancel();
+            "Cancelando a semente do Common Crawl (para na próxima verificação).".into()
         }
         "remove_url" => {
             anyhow::ensure!(c.remove_url(&b.text)?, "URL inválida");

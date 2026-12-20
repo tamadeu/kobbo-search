@@ -289,6 +289,15 @@ pub struct CrawlConfig {
     #[arg(long, env = "MAX_SUBDOMAINS", default_value_t = 300)]
     pub max_subdomains: u32,
 
+    /// Sufixos aceitos na semente pelo Common Crawl
+    #[arg(
+        long,
+        env = "COMMONCRAWL_SUFFIXES",
+        value_delimiter = ',',
+        default_value = ".br"
+    )]
+    pub commoncrawl_suffixes: Vec<String>,
+
     /// Para depois de N páginas (0 = sem limite)
     #[arg(long, env = "MAX_PAGES", default_value_t = 0)]
     pub max_pages: u64,

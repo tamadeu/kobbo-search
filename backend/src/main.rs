@@ -2,6 +2,7 @@ mod admin;
 mod answer;
 mod backup;
 mod clickhouse;
+mod commoncrawl;
 mod config;
 mod crawler;
 mod embed;

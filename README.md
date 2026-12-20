@@ -246,6 +246,23 @@ andam devagar, mas não param; a sobra vai para as mais altas. A fila do formato
 convertida uma vez, no primeiro start. O painel mostra a fila dividida em alta/média/baixa,
 e `kobbo-search stats` mostra as 8 faixas.
 
+## Semente pelo Common Crawl
+
+**Admin → Painel → Semente pelo Common Crawl** lê o ranking de domínios do grafo de links
+mais recente do Common Crawl (`backend/src/commoncrawl.rs`). O ranking é ordenado por
+centralidade harmônica, então os domínios mais linkados vêm primeiro. O botão filtra os
+domínios `.br` e põe a página inicial de cada um na fila.
+
+- O arquivo tem vários GiB, mas é lido em fluxo e a leitura para no limite escolhido
+  (padrão 200 mil domínios). Nada fica salvo além da fila.
+- **Prioridade:** os 10 mil primeiros entram na faixa 2, até 60 mil na faixa 3, o resto na 4.
+  Valem os limites por site; domínios já conhecidos e bloqueados ficam de fora.
+- Pode rodar de novo quando sair um grafo novo: só os domínios novos entram.
+- `COMMONCRAWL_SUFFIXES` (padrão `.br`) escolhe os sufixos aceitos.
+- No campo do botão dá para passar a versão do grafo ou a URL de um espelho do arquivo depois
+  do número (`200000 cc-main-2026-sep-oct-nov`).
+- O andamento fica em `$DATA_DIR/commoncrawl.json` e aparece no painel.
+
 ## Recrawl condicional
 
 O crawler guarda o `ETag` e o `Last-Modified` de cada página que respondeu 2xx. No recrawl,

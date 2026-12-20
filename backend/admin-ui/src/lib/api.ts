@@ -72,6 +72,19 @@ export type Stats = {
     last_bytes: number | null
     last_error: string | null
   }
+  commoncrawl?: {
+    running: boolean
+    release: string
+    limit: number
+    scanned: number
+    matched: number
+    added: number
+    known: number
+    rejected: number
+    started_at: string
+    finished_at: string
+    error: string | null
+  }
   entities?: {
     available: boolean
     count: number

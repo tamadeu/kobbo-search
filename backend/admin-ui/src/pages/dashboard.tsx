@@ -25,6 +25,7 @@ import {
   Sparkles,
   Trash2,
   Zap,
+  Sprout,
 } from "lucide-react"
 import { api, type ActionResult, type Config, type Fetch, type Me, type Stats } from "@/lib/api"
 import { fmt, fmtBytes, fmtDuration } from "@/lib/utils"
@@ -305,6 +306,12 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         </Card>
         <BackupCard s={s} onRun={() => run("backup")} busy={busy} />
         <EntitiesCard s={s} onRun={() => run("entities_import")} busy={busy} />
+        <CommonCrawlCard
+          s={s}
+          onRun={(text) => run("commoncrawl", text)}
+          onCancel={() => run("commoncrawl_cancel")}
+          busy={busy}
+        />
         </div>
       </div>
 
@@ -528,6 +535,82 @@ function EntitiesCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: 
           <Button variant="outline" size="sm" disabled={e.running || busy} onClick={start}>
             {e.available ? "Atualizar" : "Importar"}
           </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function CommonCrawlCard({
+  s,
+  onRun,
+  onCancel,
+  busy,
+}: {
+  s?: Stats
+  onRun: (text: string) => void
+  onCancel: () => void
+  busy: boolean
+}) {
+  const c = s?.commoncrawl
+  const [limit, setLimit] = useState("200000")
+  const pct = c?.limit ? Math.min(100, (c.matched * 100) / c.limit) : 0
+  const when = c?.finished_at
+    ? new Date(c.finished_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : null
+  return (
+    <Card className="gap-3 py-5">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Sprout className="size-4" /> Semente pelo Common Crawl
+        </CardTitle>
+        <CardDescription>Domínios .br mais linkados da web, direto na fila</CardDescription>
+        <CardAction>
+          {c?.running ? (
+            <Badge variant="secondary">
+              <Loader2 className="animate-spin" /> importando
+            </Badge>
+          ) : c?.finished_at && !c.error ? (
+            <Badge variant="success">{fmt(c.added)} novos</Badge>
+          ) : null}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="grid gap-3 text-sm">
+        {c?.running && (
+          <div className="grid gap-2">
+            <Progress value={pct} />
+            <div className="text-muted-foreground text-xs tabular-nums">
+              {fmt(c.scanned)} linhas lidas · {fmt(c.matched)} de {fmt(c.limit)} domínios · {fmt(c.added)} novos ·{" "}
+              {fmt(c.known)} já conhecidos
+            </div>
+          </div>
+        )}
+        {!c?.running && c?.error && <span className="text-destructive line-clamp-2 break-words">{c.error}</span>}
+        {!c?.running && when && !c?.error && (
+          <span className="text-muted-foreground">
+            {c?.release} · {fmt(c?.added)} novos, {fmt(c?.known)} já conhecidos · em {when}
+          </span>
+        )}
+        <div className="flex items-center gap-2">
+          {c?.running ? (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onCancel}>
+              Cancelar
+            </Button>
+          ) : (
+            <>
+              <Input
+                className="h-8 w-32"
+                inputMode="numeric"
+                value={limit}
+                onChange={(e) => setLimit(e.target.value.replace(/\D/g, ""))}
+                aria-label="Quantidade de domínios"
+              />
+              <span className="text-muted-foreground flex-1 text-xs">domínios</span>
+              <Button variant="outline" size="sm" disabled={busy || !limit} onClick={() => onRun(limit)}>
+                Importar
+              </Button>
+            </>
+          )}
         </div>
       </CardContent>
     </Card>
