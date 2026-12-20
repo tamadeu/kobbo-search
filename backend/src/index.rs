@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::embed::Semantic;
+use crate::parse::strip_bot_signature;
 use crate::query::{self, ParsedQuery};
 use crate::rank::HostRanks;
 use crate::signals::{Signals, norm_query};
@@ -178,6 +179,8 @@ pub struct Hit {
     pub semantic: Option<f32>,
     pub host_rank: f32,
     pub click_boost: f32,
+    /// Multiplicador de relevância textual (palavra exata, domínio, título)
+    pub relevance: f32,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -193,6 +196,9 @@ pub struct SearchResults {
     pub did_you_mean: Option<String>,
     /// A busca original não teve resultado e estes são da versão corrigida
     pub corrected_from: Option<String>,
+    /// O primeiro resultado tem todas as palavras exatamente como digitadas
+    #[serde(skip)]
+    top_is_exact: bool,
 }
 
 /// Candidatos do BM25 e da semântica que entram na fusão.
@@ -203,6 +209,32 @@ const RRF_K: f32 = 60.0;
 const SEMANTIC_WEIGHT: f32 = 0.8;
 /// Teto do bônus de HostRank para resultados que vieram só da semântica.
 const SEMANTIC_ONLY_MAX_HOST_BOOST: f32 = 1.15;
+
+/// Peso de cada palavra da busca conforme aparece na página (ver `Relevance`).
+/// O stemmer junta grafias diferentes ("kobbo", "kobbe" e "kobbie" viram "kobb") e a
+/// tolerância a erros aceita variações; a palavra exatamente como digitada vale mais.
+const WORD_EXACT: f32 = 1.0;
+/// Singular/plural da palavra ("vinho" ↔ "vinhos")
+const WORD_INFLECTED: f32 = 0.9;
+/// Só bateu pelo radical, prefixo ou erro de digitação
+const WORD_LOOSE: f32 = 0.5;
+/// Página que veio só da semântica (não tem as palavras, por definição)
+const SEMANTIC_ONLY_RELEVANCE: f32 = 0.8;
+/// Palavra da busca é o nome do domínio (busca pelo site: "kobbo" → kobbo.com.br)
+const NAV_DOMAIN_BOOST: f32 = 1.8;
+/// Palavra da busca é outro rótulo do host (subdomínio: "search" em search.kobbo.com.br)
+const NAV_LABEL_BOOST: f32 = 1.3;
+/// Página inicial do domínio buscado
+const NAV_HOME_BOOST: f32 = 1.4;
+/// Todas as palavras exatas no título
+const TITLE_EXACT_BOOST: f32 = 1.2;
+/// Quanto do corpo é lido para conferir a palavra exata
+const EXACT_SCAN_CHARS: usize = 60_000;
+/// Rótulos de domínio que não identificam o site
+const GENERIC_LABELS: &[&str] = &[
+    "www", "com", "br", "org", "net", "gov", "edu", "mil", "jus", "leg", "mp", "def", "art",
+    "blog", "io", "co", "app", "dev", "info", "biz", "me", "tv", "us", "uk", "pt", "ai",
+];
 
 pub struct SearchService {
     index: Index,
@@ -289,7 +321,8 @@ impl SearchService {
                 }
             }
         }
-        res.did_you_mean = correction;
+        // a palavra existe no índice e o melhor resultado a tem exatamente: não é erro
+        res.did_you_mean = correction.filter(|_| !res.top_is_exact);
         res.took_ms = started.elapsed().as_millis() as u64;
         Ok(res)
     }
@@ -490,6 +523,14 @@ impl SearchService {
                 host_boost = host_boost.min(SEMANTIC_ONLY_MAX_HOST_BOOST);
             }
             let click_boost = self.signals.click_boost(&norm_q, &url);
+            let relevance = if c.bm25_rank.is_some() {
+                Relevance::of(&parsed.words, &doc, f, &url, &host)
+            } else {
+                Relevance {
+                    factor: SEMANTIC_ONLY_RELEVANCE,
+                    all_exact: false,
+                }
+            };
             let rrf = c
                 .bm25_rank
                 .map(|r| 1.0 / (RRF_K + r as f32 + 1.0))
@@ -497,10 +538,11 @@ impl SearchService {
                 + c.sem_rank
                     .map(|r| SEMANTIC_WEIGHT / (RRF_K + r as f32 + 1.0))
                     .unwrap_or(0.0);
-            let score = rrf * 1000.0 * host_boost * click_boost;
-            scored.push((score, c, doc, url, host, host_rank, click_boost));
+            let score = rrf * 1000.0 * host_boost * click_boost * relevance.factor;
+            scored.push((score, c, doc, url, host, host_rank, click_boost, relevance));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        res.top_is_exact = scored.first().is_some_and(|s| s.7.all_exact);
 
         let snippets = match &text_q {
             Some(q) => {
@@ -510,7 +552,7 @@ impl SearchService {
             }
             None => None,
         };
-        for (score, c, doc, url, host, host_rank, click_boost) in
+        for (score, c, doc, url, host, host_rank, click_boost, relevance) in
             scored.into_iter().skip(offset).take(limit)
         {
             let snippet = snippets
@@ -533,6 +575,7 @@ impl SearchService {
                 semantic: c.sim,
                 host_rank,
                 click_boost,
+                relevance: relevance.factor,
             });
         }
         Ok(res)
@@ -665,6 +708,142 @@ impl SearchService {
     }
 }
 
+/// Relevância textual de uma página para as palavras da busca, conferida no texto
+/// armazenado (sem stemmer), para separar a palavra exata das variações que o BM25
+/// também aceita. Vale também para o índice que já existe, sem reindexar.
+struct Relevance {
+    factor: f32,
+    all_exact: bool,
+}
+
+impl Relevance {
+    fn of(words: &[String], doc: &TantivyDocument, f: Fields, url: &str, host: &str) -> Self {
+        let words: Vec<String> = words
+            .iter()
+            .flat_map(|w| {
+                fold(w)
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| t.chars().count() >= 2)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if words.is_empty() {
+            return Self {
+                factor: 1.0,
+                all_exact: false,
+            };
+        }
+        let get = |field: Field| {
+            doc.get_first(field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+        };
+        let title = fold(&strip_bot_signature(get(f.title)));
+        let body_raw = get(f.body);
+        let body_cut = match body_raw.char_indices().nth(EXACT_SCAN_CHARS) {
+            Some((i, _)) => &body_raw[..i],
+            None => body_raw,
+        };
+        // o texto indexado antes desta correção ainda pode ter o user agent do crawler
+        let text = fold(&format!(
+            "{title} {} {} {url}",
+            strip_bot_signature(get(f.description)),
+            strip_bot_signature(body_cut),
+        ));
+
+        let mut sum = 0.0;
+        let mut all_exact = true;
+        let mut title_exact = true;
+        for w in &words {
+            let weight = if has_word(&text, w) {
+                WORD_EXACT
+            } else if inflections(w).iter().any(|v| has_word(&text, v)) {
+                WORD_INFLECTED
+            } else {
+                WORD_LOOSE
+            };
+            if weight < WORD_EXACT {
+                all_exact = false;
+            }
+            if !has_word(&title, w) {
+                title_exact = false;
+            }
+            sum += weight;
+        }
+        let mut factor = sum / words.len() as f32;
+        if title_exact {
+            factor *= TITLE_EXACT_BOOST;
+        }
+        let nav = nav_boost(&words, host, url);
+        if nav > 1.0 {
+            all_exact = true;
+        }
+        Self {
+            factor: factor * nav,
+            all_exact,
+        }
+    }
+}
+
+/// `w` aparece como palavra inteira em `hay` (os dois já em `fold`).
+fn has_word(hay: &str, w: &str) -> bool {
+    let mut from = 0;
+    while let Some(p) = hay[from..].find(w) {
+        let start = from + p;
+        let end = start + w.len();
+        let before = hay[..start].chars().next_back();
+        let after = hay[end..].chars().next();
+        if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) {
+            return true;
+        }
+        from = start + w.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Singular e plural mais comuns em português.
+fn inflections(w: &str) -> Vec<String> {
+    let mut v = vec![format!("{w}s"), format!("{w}es")];
+    if let Some(s) = w.strip_suffix("es").filter(|s| s.chars().count() >= 3) {
+        v.push(s.to_owned());
+    }
+    if let Some(s) = w.strip_suffix('s').filter(|s| s.chars().count() >= 3) {
+        v.push(s.to_owned());
+    }
+    v
+}
+
+/// Bônus quando a busca é pelo nome do site.
+fn nav_boost(words: &[String], host: &str, url: &str) -> f32 {
+    let labels: Vec<&str> = host
+        .split('.')
+        .filter(|l| !l.is_empty() && !GENERIC_LABELS.contains(l))
+        .collect();
+    let Some(&domain) = labels.last() else {
+        return 1.0;
+    };
+    let joined: String = words.concat();
+    let is = |l: &str| l.len() >= 3 && (words.iter().any(|w| w == l) || joined == l);
+    let mut boost = if is(domain) {
+        NAV_DOMAIN_BOOST
+    } else if labels.iter().any(|l| is(l)) {
+        NAV_LABEL_BOOST
+    } else {
+        return 1.0;
+    };
+    // página inicial do próprio domínio (sem subdomínio além de www)
+    let path = url
+        .split_once("://")
+        .map_or(url, |(_, r)| r)
+        .split_once('/')
+        .map_or("", |(_, p)| p);
+    if is(domain) && labels.len() == 1 && (path.is_empty() || path == "/") {
+        boost *= NAV_HOME_BOOST;
+    }
+    boost
+}
+
 fn regex_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len() * 2);
     for c in s.chars() {
@@ -735,6 +914,104 @@ mod tests {
             r.hits[0].snippet
         );
         assert_eq!(svc.search("vinho inexistentexyz", 0, 5).unwrap().total, 0);
+    }
+
+    fn open_with(docs: &[(&str, &str, &str, &str)]) -> (tempfile::TempDir, SearchService) {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = Indexer::open(dir.path()).unwrap();
+        for (url, host, title, body) in docs {
+            ix.upsert(&IndexDoc {
+                url,
+                host,
+                title,
+                description: "",
+                body,
+                lang: "",
+                fetched_at: 0,
+            })
+            .unwrap();
+        }
+        ix.commit().unwrap();
+        drop(ix);
+        let svc = SearchService::open(
+            dir.path(),
+            HostRanks::load(dir.path().join("x.tsv")),
+            Arc::new(Vocab::load(dir.path().join("v.tsv"))),
+            Arc::new(Signals::default()),
+            Arc::new(OnceLock::new()),
+        )
+        .unwrap();
+        (dir, svc)
+    }
+
+    #[test]
+    fn exact_word_and_domain_beat_stem_collisions() {
+        // "kobbe" e "kobbie" têm o mesmo radical de "kobbo" no stemmer português;
+        // a página de erro só tem "kobbo" dentro do user agent do crawler.
+        let (_d, svc) = open_with(&[
+            (
+                "https://noticias.com.br/inglaterra",
+                "noticias.com.br",
+                "Inglaterra x Espanha: palpite",
+                "Kobbie Mainoo deve começar no meio-campo. Kobbie Mainoo é titular.",
+            ),
+            (
+                "https://podcast.com.br/erdsee",
+                "podcast.com.br",
+                "Podcast Erdsee",
+                "Nach dem Sieg über Kobbe kehrt Ged zurück",
+            ),
+            (
+                "https://saae.gov.br/erro",
+                "saae.gov.br",
+                "Portal",
+                "Erro. HTTP user agent: KobboBot/0.1 (+https://kobbo.com.br/bot)",
+            ),
+            (
+                "https://kobbo.com.br/funcionalidades",
+                "kobbo.com.br",
+                "Funcionalidades · Kobbo",
+                "Conheça as funcionalidades da plataforma: hierarquia, planos, agentes, \
+                 integrações, relatórios, permissões e muito mais para a sua empresa.",
+            ),
+            (
+                "https://kobbo.com.br/",
+                "kobbo.com.br",
+                "Kobbo — monte sua empresa com agentes",
+                "A plataforma para montar uma empresa inteira com agentes de IA.",
+            ),
+        ]);
+        let r = svc.search("kobbo", 0, 10).unwrap();
+        let urls: Vec<&str> = r.hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls[0], "https://kobbo.com.br/", "ordem: {urls:?}");
+        assert_eq!(
+            urls[1], "https://kobbo.com.br/funcionalidades",
+            "ordem: {urls:?}"
+        );
+        assert_eq!(r.did_you_mean, None);
+    }
+
+    #[test]
+    fn word_helpers() {
+        assert!(has_word("conheca a kobbo hoje", "kobbo"));
+        assert!(!has_word("kobbobot e kobbie", "kobbo"));
+        assert!(has_word("ação kobbo", "kobbo"));
+        assert!(!has_word("nãokobbo", "kobbo"));
+        assert!(inflections("vinho").contains(&"vinhos".to_owned()));
+        assert!(inflections("vinhos").contains(&"vinho".to_owned()));
+        let w = vec!["kobbo".to_owned()];
+        assert!(nav_boost(&w, "kobbo.com.br", "https://kobbo.com.br/") > NAV_DOMAIN_BOOST);
+        assert_eq!(
+            nav_boost(&w, "kobbo.com.br", "https://kobbo.com.br/blog"),
+            NAV_DOMAIN_BOOST
+        );
+        assert_eq!(
+            nav_boost(&w, "search.kobbo.com.br", "https://search.kobbo.com.br/"),
+            NAV_DOMAIN_BOOST
+        );
+        assert_eq!(nav_boost(&w, "outro.com.br", "https://outro.com.br/"), 1.0);
+        let two = vec!["sunny".to_owned(), "labs".to_owned()];
+        assert!(nav_boost(&two, "sunnylabs.com.br", "https://sunnylabs.com.br/") > 1.0);
     }
 
     #[test]

@@ -1091,6 +1091,8 @@ impl Crawler {
             skip_reason.get_or_insert("noindex");
         } else if parsed.text.is_empty() {
             skip_reason.get_or_insert("sem texto");
+        } else if parsed.soft_error {
+            skip_reason.get_or_insert("página de erro com status 2xx (soft 404)");
         }
 
         // quase-duplicatas (mesmo conteúdo em outra URL)

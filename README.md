@@ -125,7 +125,19 @@ O frontend repassa o IP do visitante, então o limite vale também para as pági
 Ranking: BM25 (título ×3, descrição ×1,5, corpo) com todos os termos obrigatórios (200
 candidatos) + até 100 vizinhos semânticos acima de `SEMANTIC_MIN_SIM` (padrão 0,85; o e5-small
 põe quase tudo acima de 0,80), fundidos por RRF e
-multiplicados por `1 + 0,3 × ln(1 + hostrank)` e pelo reforço de cliques.
+multiplicados por `1 + 0,3 × ln(1 + hostrank)`, pelo reforço de cliques e pela relevância
+textual (`relevance`), conferida no texto armazenado, sem stemmer:
+
+- cada palavra vale 1,0 se aparece exatamente como digitada, 0,9 no singular/plural e 0,5 se
+  só bateu pelo radical, prefixo ou erro de digitação (o stemmer junta "kobbo", "kobbe" e
+  "kobbie"); páginas só da semântica valem 0,8;
+- todas as palavras no título: ×1,2;
+- palavra igual ao nome do domínio (busca pelo site): ×1,8, e ×1,4 a mais na página inicial;
+  igual a outro rótulo do host (subdomínio): ×1,3.
+
+"Você quis dizer" não aparece quando o primeiro resultado tem a palavra exata. O crawler
+tira do texto a assinatura do próprio user agent (páginas de erro costumam mostrá-la), ignora
+`<nav>` e links "Pular para o conteúdo", e não indexa páginas de erro servidas com status 200.
 
 ## Área admin
 
