@@ -467,7 +467,7 @@ function EntitiesCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: 
   const start = () => {
     if (
       window.confirm(
-        "Importar o Wikidata? O dump tem cerca de 140 GB e é lido direto da internet (nada fica salvo além da base filtrada). Leva algumas horas e a busca continua funcionando com a base atual."
+        "Importar por aqui? Leva algumas horas e um deploy no meio interrompe a importação (ela recomeça do zero). O recomendado é o serviço separado `entities worker` no Dokploy (veja o README). Importar assim mesmo?"
       )
     )
       onRun()
@@ -482,7 +482,7 @@ function EntitiesCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: 
         <CardAction>
           {e.running ? (
             <Badge variant="secondary">
-              <Loader2 className="animate-spin" /> importando
+              <Loader2 className="animate-spin" /> {e.external ? "importando no worker" : "importando"}
             </Badge>
           ) : e.available ? (
             <Badge variant="success">{fmt(e.count)} fichas</Badge>
@@ -514,7 +514,8 @@ function EntitiesCard({ s, onRun, busy }: { s?: Stats; onRun: () => void; busy: 
             ) : when ? (
               <>
                 Importado em <span className="text-foreground">{when}</span>
-                {e.refresh_days > 0 && <> · atualiza a cada {e.refresh_days} dias</>}
+                {e.refresh_days > 0 && <> · o worker atualiza a cada {e.refresh_days} dias</>}
+                {e.s3_copy && <> · cópia no S3</>}
               </>
             ) : (
               "Ainda sem base. A primeira importação leva algumas horas."

@@ -788,7 +788,28 @@ pub struct EntitiesStatus {
     pub started_at: Option<u64>,
     pub error: Option<String>,
     pub refresh_days: f64,
+    /// a importação está rodando em outro processo (serviço `entities worker`)
+    pub external: bool,
+    /// cópia da base no S3 (geração), para restaurar sem reimportar
+    pub s3_copy: Option<String>,
 }
+
+/// Progresso da importação em disco: outro processo (o admin da busca) lê para mostrar.
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct ImportProgress {
+    phase: String,
+    started_at: Option<u64>,
+    updated_at: u64,
+    bytes: u64,
+    total_bytes: u64,
+    lines: u64,
+    kept: u64,
+    error: Option<String>,
+    finished: bool,
+}
+
+const PROGRESS_FILE: &str = "IMPORT.json";
+const S3_PREFIX: &str = "entities";
 
 pub struct Entities {
     base: PathBuf,
@@ -802,10 +823,30 @@ pub struct Entities {
     state: Mutex<(String, Option<u64>, Option<String>)>, // (fase, início, erro)
     http: reqwest::Client,
     wiki_sem: tokio::sync::Semaphore,
+    s3: Mutex<Option<crate::s3::Store>>,
+    s3_copy: Mutex<Option<String>>,
+    /// processo só de importação: não mantém a base aberta (a busca abre)
+    worker: AtomicBool,
+    last_progress: Mutex<std::time::Instant>,
 }
 
 impl Entities {
     pub fn open(data_dir: &Path, cfg: EntitiesConfig) -> Arc<Self> {
+        let me = Self::new(data_dir, cfg);
+        if let Err(e) = me.reload() {
+            warn!("painel de entidades: {e:#}");
+        }
+        me
+    }
+
+    /// Para o serviço de importação: nunca abre a base em uso (a busca a mantém aberta).
+    pub fn open_for_worker(data_dir: &Path, cfg: EntitiesConfig) -> Arc<Self> {
+        let me = Self::new(data_dir, cfg);
+        me.worker.store(true, Ordering::SeqCst);
+        me
+    }
+
+    fn new(data_dir: &Path, cfg: EntitiesConfig) -> Arc<Self> {
         let base = data_dir.join("entities");
         let me = Arc::new(Self {
             http: reqwest::Client::builder()
@@ -823,10 +864,11 @@ impl Entities {
             kept: AtomicU64::new(0),
             state: Mutex::new((String::new(), None, None)),
             wiki_sem: tokio::sync::Semaphore::new(4),
+            s3: Mutex::new(None),
+            s3_copy: Mutex::new(None),
+            worker: AtomicBool::new(false),
+            last_progress: Mutex::new(std::time::Instant::now()),
         });
-        if let Err(e) = me.reload() {
-            warn!("painel de entidades: {e:#}");
-        }
         me
     }
 
@@ -869,28 +911,258 @@ impl Entities {
                 let _ = tokio::task::spawn_blocking(move || m.reload()).await;
             }
         });
-        if self.cfg.refresh_days > 0.0 {
-            let me = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(600)).await;
-                loop {
-                    let age_ms = me
-                        .db()
-                        .and_then(|d| d.meta("finished_at"))
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .map(|t| now_ms().saturating_sub(t));
-                    let due = age_ms.is_none_or(|a| a as f64 > me.cfg.refresh_days * 86_400_000.0);
-                    if due {
-                        me.clone().spawn_import(None);
-                    }
-                    tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        // a atualização periódica fica com o serviço `entities worker`: aqui, cada deploy
+        // matava a importação no meio (ela leva horas)
+    }
+
+    /// Bucket S3 para a cópia da base. Sem base local, restaura de lá em segundo plano.
+    pub fn set_store(self: &Arc<Self>, store: Option<crate::s3::Store>) {
+        let Some(store) = store else { return };
+        *self.s3.lock().unwrap() = Some(store);
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.refresh_s3_copy().await;
+            if me.db().is_none() && !me.worker.load(Ordering::Relaxed) {
+                match me.restore_from_s3().await {
+                    Ok(true) => {}
+                    Ok(false) => {}
+                    Err(e) => warn!("restaurando entidades do S3: {e:#}"),
                 }
-            });
+            }
+        });
+    }
+
+    fn store(&self) -> Option<crate::s3::Store> {
+        self.s3.lock().unwrap().clone()
+    }
+
+    async fn refresh_s3_copy(&self) {
+        let Some(store) = self.store() else { return };
+        let latest = crate::s3::get_bytes(&store, &format!("{S3_PREFIX}/LATEST"))
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.starts_with("gen-") && !s.contains('/'));
+        *self.s3_copy.lock().unwrap() = latest;
+    }
+
+    /// Envia a geração (já fechada) ao S3: arquivos primeiro, `LATEST` por último.
+    async fn snapshot_to_s3(&self, generation: &str) -> Result<u64> {
+        use object_store::ObjectStoreExt as _;
+        let store = self.store().context("S3 não configurado")?;
+        let dir = self.base.join(generation);
+        let mut total = 0u64;
+        for e in std::fs::read_dir(&dir)?.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == "LOCK" || name.starts_with("LOG") {
+                    continue;
+                }
+                total += crate::s3::upload_file(
+                    &store,
+                    &format!("{S3_PREFIX}/{generation}/{name}"),
+                    &e.path(),
+                )
+                .await?;
+            }
         }
+        crate::s3::put_bytes(
+            &store,
+            &format!("{S3_PREFIX}/LATEST"),
+            generation.as_bytes().to_vec(),
+        )
+        .await?;
+        // cópias antigas
+        for o in crate::s3::list(&store, S3_PREFIX).await.unwrap_or_default() {
+            let key = o.location.to_string();
+            let g = key.split('/').nth(1).unwrap_or_default();
+            if g.starts_with("gen-") && g != generation {
+                let _ = store.delete(&o.location).await;
+            }
+        }
+        *self.s3_copy.lock().unwrap() = Some(generation.to_owned());
+        info!(
+            geracao = generation,
+            bytes = total,
+            "cópia das entidades no S3"
+        );
+        Ok(total)
+    }
+
+    /// Baixa a última cópia do S3 quando não há base local. `true` se restaurou.
+    pub async fn restore_from_s3(&self) -> Result<bool> {
+        let Some(store) = self.store() else {
+            return Ok(false);
+        };
+        self.refresh_s3_copy().await;
+        let Some(generation) = self.s3_copy.lock().unwrap().clone() else {
+            return Ok(false);
+        };
+        if self.current_name().as_deref() == Some(generation.as_str())
+            && self.base.join(&generation).exists()
+        {
+            return Ok(false);
+        }
+        info!(geracao = %generation, "restaurando entidades do S3");
+        let part = self
+            .base
+            .join(format!("{generation}.part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&part);
+        std::fs::create_dir_all(&part)?;
+        let prefix = format!("{S3_PREFIX}/{generation}/");
+        let mut total = 0u64;
+        for o in crate::s3::list(&store, &prefix).await? {
+            let key = o.location.to_string();
+            let name = key.rsplit('/').next().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            total += crate::s3::download_file(&store, &key, &part.join(name)).await?;
+        }
+        let dest = self.base.join(&generation);
+        if dest.exists() {
+            // outro processo restaurou ao mesmo tempo
+            let _ = std::fs::remove_dir_all(&part);
+        } else {
+            std::fs::rename(&part, &dest)?;
+        }
+        let tmp = self.base.join("CURRENT.tmp");
+        std::fs::write(&tmp, &generation)?;
+        std::fs::rename(&tmp, self.base.join("CURRENT"))?;
+        if !self.worker.load(Ordering::Relaxed) {
+            self.reload()?;
+        }
+        info!(geracao = %generation, bytes = total, "entidades restauradas do S3");
+        Ok(true)
+    }
+
+    /// Serviço só de importação (`kobbo-search entities worker`), separado da busca para os
+    /// deploys dela não interromperem a importação. Sem base, restaura do S3 ou importa;
+    /// depois reimporta a cada ENTITIES_REFRESH_DAYS. Reiniciar o serviço não duplica nada.
+    pub async fn run_worker(self: Arc<Self>) -> Result<()> {
+        self.worker.store(true, Ordering::SeqCst);
+        // a busca abre a base; este processo não a segura
+        *self.cur.write().unwrap() = None;
+        loop {
+            let age_days = self.current_age_days();
+            let due = match age_days {
+                None => true,
+                Some(d) => self.cfg.refresh_days > 0.0 && d > self.cfg.refresh_days,
+            };
+            if age_days.is_none() {
+                match self.restore_from_s3().await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => warn!("restaurando entidades do S3: {e:#}"),
+                }
+            }
+            if due {
+                if !self.running.swap(true, Ordering::SeqCst) {
+                    let me = self.clone();
+                    let src = self.cfg.dump_url.clone();
+                    let r = tokio::task::spawn_blocking(move || me.import_now(&src)).await;
+                    match r {
+                        Ok(Ok(n)) => info!(entidades = n, "importação do worker concluída"),
+                        Ok(Err(e)) => {
+                            warn!("importação do worker falhou: {e:#}; nova tentativa em 1 h");
+                        }
+                        Err(e) => warn!("importação do worker: {e}"),
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    }
+
+    /// Idade da geração em uso, pela data do arquivo CURRENT.
+    fn current_age_days(&self) -> Option<f64> {
+        let name = self.current_name()?;
+        if !self.base.join(&name).exists() {
+            return None;
+        }
+        let m = std::fs::metadata(self.base.join("CURRENT"))
+            .ok()?
+            .modified()
+            .ok()?;
+        Some(m.elapsed().unwrap_or_default().as_secs_f64() / 86_400.0)
+    }
+
+    fn write_progress(&self, finished: bool) {
+        let st = self.state.lock().unwrap().clone();
+        let p = ImportProgress {
+            phase: st.0,
+            started_at: st.1,
+            updated_at: now_ms(),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            lines: self.lines.load(Ordering::Relaxed),
+            kept: self.kept.load(Ordering::Relaxed),
+            error: st.2,
+            finished,
+        };
+        let _ = std::fs::create_dir_all(&self.base);
+        let tmp = self.base.join("IMPORT.json.tmp");
+        if std::fs::write(&tmp, serde_json::to_vec(&p).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(tmp, self.base.join(PROGRESS_FILE));
+        }
+    }
+
+    /// Grava o progresso no máximo a cada 10 s.
+    fn progress_tick(&self) {
+        let mut last = self.last_progress.lock().unwrap();
+        if last.elapsed() >= Duration::from_secs(10) {
+            *last = std::time::Instant::now();
+            drop(last);
+            self.write_progress(false);
+        }
+    }
+
+    fn read_progress(&self) -> Option<ImportProgress> {
+        serde_json::from_slice(&std::fs::read(self.base.join(PROGRESS_FILE)).ok()?).ok()
     }
 
     pub fn status(&self) -> EntitiesStatus {
         let db = self.db();
+        let running_here = self.running.load(Ordering::Relaxed);
+        if !running_here {
+            if let Some(p) = self.read_progress().filter(|p| !p.finished) {
+                let fresh = now_ms().saturating_sub(p.updated_at) < 120_000;
+                return EntitiesStatus {
+                    available: db.is_some(),
+                    count: db.as_ref().map(|d| d.count()).unwrap_or(0),
+                    generation: db.as_ref().map(|d| d.generation.clone()),
+                    imported_at: db
+                        .as_ref()
+                        .and_then(|d| d.meta("finished_at"))
+                        .and_then(|s| s.parse().ok()),
+                    source: db.as_ref().and_then(|d| d.meta("source")),
+                    running: fresh,
+                    phase: if fresh {
+                        p.phase
+                    } else {
+                        "interrompida".into()
+                    },
+                    bytes: p.bytes,
+                    total_bytes: p.total_bytes,
+                    lines: p.lines,
+                    kept: p.kept,
+                    started_at: p.started_at,
+                    error: if fresh {
+                        p.error
+                    } else {
+                        Some(
+                            "A importação parou no meio: o processo que importava reiniciou (deploy?). \
+                             Rode o serviço `entities worker` separado da busca."
+                                .into(),
+                        )
+                    },
+                    refresh_days: self.cfg.refresh_days,
+                    external: fresh,
+                    s3_copy: self.s3_copy.lock().unwrap().clone(),
+                };
+            }
+        }
         let st = self.state.lock().unwrap().clone();
         EntitiesStatus {
             available: db.is_some(),
@@ -910,12 +1182,15 @@ impl Entities {
             started_at: st.1,
             error: st.2,
             refresh_days: self.cfg.refresh_days,
+            external: false,
+            s3_copy: self.s3_copy.lock().unwrap().clone(),
         }
     }
 
     fn set_phase(&self, p: &str) {
         info!(fase = p, "importação de entidades");
         self.state.lock().unwrap().0 = p.to_owned();
+        self.write_progress(false);
     }
 
     /// Começa uma importação em segundo plano. Retorna false se já houver uma rodando.
@@ -955,6 +1230,7 @@ impl Entities {
                 }
             }
         }
+        self.write_progress(true);
         self.running.store(false, Ordering::SeqCst);
         r
     }
@@ -1055,6 +1331,7 @@ impl Entities {
             kept_ids.insert(e.id);
             if batch.len() >= 20_000 {
                 edb.db.write(std::mem::take(&mut batch))?;
+                self.progress_tick();
             }
             self.kept.store(kept_ids.len() as u64, Ordering::Relaxed);
         }
@@ -1090,11 +1367,24 @@ impl Entities {
         edb.db.flush()?;
         drop(edb);
 
+        // cópia no S3 antes de ativar: se o volume se perder, volta sem reimportar
+        if self.store().is_some() {
+            self.set_phase("enviando cópia para o S3");
+            let r = tokio::runtime::Handle::try_current()
+                .map_err(anyhow::Error::from)
+                .and_then(|h| h.block_on(self.snapshot_to_s3(&generation)));
+            if let Err(e) = r {
+                warn!("cópia das entidades no S3 falhou: {e:#} (a base local vale assim mesmo)");
+            }
+        }
+
         // troca atômica: escreve CURRENT e abre a nova geração
         let tmp = self.base.join("CURRENT.tmp");
         std::fs::write(&tmp, &generation)?;
         std::fs::rename(&tmp, self.base.join("CURRENT"))?;
-        self.reload()?;
+        if !self.worker.load(Ordering::Relaxed) {
+            self.reload()?;
+        }
         self.cleanup_old(&generation);
         info!(entidades = count, linhas = n_lines, geracao = %generation, "importação de entidades concluída");
         Ok(count)

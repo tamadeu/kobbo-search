@@ -30,6 +30,9 @@ use anyhow::Result;
 use clap::Parser;
 use tracing::info;
 
+/// Marca do serviço de importação, lida pelo `healthcheck` (sem HTTP para conferir).
+const WORKER_MARK: &str = "/tmp/kobbo-search.worker";
+
 use config::{Cli, Command};
 
 /// Núcleos disponíveis para o processo (respeita o limite de CPU do container).
@@ -127,6 +130,15 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Healthcheck => {
             // usado pelo HEALTHCHECK do Docker: o Swarm/Traefik só mandam tráfego quando responde
+            // o serviço de importação não tem HTTP: vale estar vivo
+            if let Some(pid) = std::fs::read_to_string(WORKER_MARK)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    return Ok(());
+                }
+            }
             let addr = std::env::var("HTTP_ADDR").unwrap_or_default();
             if addr.trim().is_empty() {
                 return Ok(());
@@ -222,10 +234,24 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Entities {
             storage,
             entities,
+            s3,
             cmd,
         } => {
-            let ents = entities::Entities::open(&storage.data_dir, entities);
+            let ents = if matches!(cmd, config::EntitiesCmd::Worker) {
+                entities::Entities::open_for_worker(&storage.data_dir, entities)
+            } else {
+                entities::Entities::open(&storage.data_dir, entities)
+            };
+            let store = s3::client(&s3).unwrap_or(None);
+            if !matches!(cmd, config::EntitiesCmd::Lookup { .. }) && store.is_some() {
+                ents.set_store(store);
+            }
             match cmd {
+                config::EntitiesCmd::Worker => {
+                    info!("serviço de importação de entidades");
+                    let _ = std::fs::write(WORKER_MARK, std::process::id().to_string());
+                    ents.run_worker().await?;
+                }
                 config::EntitiesCmd::Import { source } => {
                     let src = source.unwrap_or_else(|| ents.status().source.unwrap_or_default());
                     let src = if src.is_empty() {

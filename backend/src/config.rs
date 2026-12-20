@@ -84,6 +84,8 @@ pub enum Command {
         storage: StorageConfig,
         #[command(flatten)]
         entities: EntitiesConfig,
+        #[command(flatten)]
+        s3: S3Config,
         #[command(subcommand)]
         cmd: EntitiesCmd,
     },
@@ -98,12 +100,15 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum EntitiesCmd {
-    /// Importa o dump do Wikidata (URL ou arquivo .json/.json.gz). Pode levar horas;
-    /// com o crawler rodando, prefira o botão no admin.
+    /// Importa o dump do Wikidata (URL ou arquivo .json/.json.gz) uma vez. Pode levar horas.
     Import {
         /// Padrão: ENTITIES_DUMP_URL
         source: Option<String>,
     },
+    /// Serviço de importação, separado da busca: sem base, restaura do S3 ou importa;
+    /// depois reimporta a cada ENTITIES_REFRESH_DAYS. Use como um app próprio no Dokploy
+    /// com o mesmo volume, para os deploys da busca não interromperem a importação.
+    Worker,
     /// Mostra a ficha que uma busca mostraria
     Lookup { query: String },
 }
@@ -412,6 +417,7 @@ mod tests {
             vec!["kobbo-search", "crawl"],
             vec!["kobbo-search", "serve"],
             vec!["kobbo-search", "entities", "lookup", "x"],
+            vec!["kobbo-search", "entities", "worker"],
         ] {
             Cli::try_parse_from(args.clone()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }

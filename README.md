@@ -196,19 +196,35 @@ entidade conhecida: "Paraná", "quem foi Santos Dumont", "Curitiba".
   lista as outras em "Também pode ser" (`?e=Q…` força uma delas).
 - **Buscas com operadores** (`site:`, aspas, `-palavra`) não mostram ficha.
 
-A base não vem pronta: importe uma vez pelo admin (Painel → Painel de entidades → Importar)
-ou pela linha de comando. O dump do Wikidata (~140 GB comprimido) é lido direto da internet,
-sem ser salvo; se a conexão cair, o download continua de onde parou. A base filtrada fica em
-`/data/entities` (alguns GB) e a busca continua usando a anterior até a nova terminar.
-Ela não entra no backup: em caso de perda, é só importar de novo.
+A base não vem pronta. O dump do Wikidata (~140 GB comprimido) é lido direto da internet,
+sem ser salvo, e a importação leva horas. A base filtrada fica em `/data/entities` (alguns GB)
+e a busca continua usando a anterior até a nova terminar.
+
+**Importe pelo serviço separado, não pelo processo da busca.** Um deploy reinicia o processo e
+a importação recomeça do zero (o dump é um gzip único: não dá para retomar do meio). O serviço
+`entities worker` roda à parte, com o mesmo volume, e os deploys da busca não o interrompem:
+
+1. No Dokploy, crie um app **kobbo-search-entities** com a mesma imagem
+   (`ghcr.io/tamadeu/kobbo-search:latest`) e o mesmo registry do app da busca.
+2. **Comando**: `entities worker` (Advanced → Command; o entrypoint já chama `kobbo-search`).
+3. **Volume**: o mesmo volume do app da busca, montado em `/data`.
+4. **Variáveis**: `DATA_DIR=/data`, as do S3 (`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`,
+   `S3_SECRET_KEY`), `ENTITIES_USER_AGENT` e `ENTITIES_REFRESH_DAYS=30`. Sem domínio, sem porta.
+5. Não ligue deploy automático nele: ele não muda quando a busca muda.
+
+O worker importa se não houver base, reimporta a cada `ENTITIES_REFRESH_DAYS` e, se reiniciar,
+não duplica nada. A busca carrega a base nova sozinha em até 1 minuto, e o admin mostra o
+progresso ("importando no worker"). Se o worker for interrompido no meio, o admin avisa.
+
+**Cópia no S3.** Ao terminar, a importação envia a base para `entities/<geração>/` no bucket
+(e `entities/LATEST`). Se o volume se perder ou num servidor novo, a busca e o worker
+restauram de lá em minutos, sem reimportar.
 
 ```bash
-kobbo-search entities import                         # ENTITIES_DUMP_URL
-kobbo-search entities import ./amostra.json.gz       # arquivo local (.json ou .json.gz)
+kobbo-search entities worker                         # serviço de importação (Dokploy)
+kobbo-search entities import ./amostra.json.gz       # importação única (arquivo ou URL)
 kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
 ```
-
-`ENTITIES_REFRESH_DAYS=30` reimporta sozinho a cada 30 dias.
 
 ## Avaliação da busca
 

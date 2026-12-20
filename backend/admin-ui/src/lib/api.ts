@@ -83,6 +83,8 @@ export type Stats = {
     started_at: number | null
     error: string | null
     refresh_days: number
+    external?: boolean
+    s3_copy?: string | null
   }
   alerts?: {
     webhook: boolean

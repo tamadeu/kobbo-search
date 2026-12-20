@@ -751,6 +751,8 @@ impl Crawler {
                 self.cfg.entities.clone(),
             );
             ents.spawn_background();
+            // cópia da base no S3; sem base local, restaura de lá
+            ents.set_store(self.s3.clone());
             // runtime próprio: o crawler, mesmo no pico, não segura as requisições da busca
             std::thread::Builder::new()
                 .name("http".into())
