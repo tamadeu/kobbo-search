@@ -216,12 +216,24 @@ async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
 
+/// Temas de "Explorar por tema" do app: `$DATA_DIR/themes.json` (lista de
+/// `{label, query, icon, image}`). Sem o arquivo, lista vazia e o app usa os dele.
+fn home_themes(st: &AppState) -> serde_json::Value {
+    st.crawler
+        .as_ref()
+        .and_then(|c| std::fs::read_to_string(c.data_dir().join("themes.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| serde_json::json!([]))
+}
+
 /// Dados da tela inicial do frontend.
 async fn api_home(State(st): State<AppState>) -> Response {
     let body = serde_json::json!({
         "docs": st.search.num_docs(),
         "top": st.search.signals.top(8),
         "answer_enabled": st.answer.is_some(),
+        "themes": home_themes(&st),
     });
     ([(header::CACHE_CONTROL, "public, max-age=60")], Json(body)).into_response()
 }

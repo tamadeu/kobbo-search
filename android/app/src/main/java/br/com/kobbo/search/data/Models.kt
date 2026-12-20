@@ -9,6 +9,17 @@ data class HomeResponse(
     val docs: Long = 0,
     val top: List<String> = emptyList(),
     val answer_enabled: Boolean = false,
+    /** temas de "Explorar por tema" definidos no servidor (vazio = os do app) */
+    val themes: List<Theme> = emptyList(),
+)
+
+/** Tema da tela inicial: `icon` é um nome conhecido pelo app (ver HomeScreen). */
+@Serializable
+data class Theme(
+    val label: String,
+    val query: String,
+    val icon: String = "",
+    val image: String = "",
 )
 
 @Serializable

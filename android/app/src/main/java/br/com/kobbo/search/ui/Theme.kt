@@ -16,19 +16,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import br.com.kobbo.search.R
 
-// Cores do guia da marca (Design System "Kobbo")
-private val Blue = Color(0xFF3B5BFD)
-private val BlueDark = Color(0xFF7B93FF)
+// Cores do guia da marca (Design System "Kobbo"), com o azul mais vivo do layout novo do app
+private val Blue = Color(0xFF1F5EFF)
+private val BlueDark = Color(0xFF7B9BFF)
 private val Ink = Color(0xFF12151C)
 
 private val Light = lightColorScheme(
     primary = Blue,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFE4E9FF),
-    onPrimaryContainer = Color(0xFF1B2A8A),
-    background = Color(0xFFF3F4F7),
+    primaryContainer = Color(0xFFE7EEFF),
+    onPrimaryContainer = Color(0xFF1240B8),
+    background = Color(0xFFF8F9FC),
     onBackground = Ink,
-    surface = Color(0xFFF3F4F7),
+    surface = Color(0xFFF8F9FC),
     onSurface = Ink,
     surfaceContainerLowest = Color.White,
     surfaceContainerLow = Color.White,
@@ -38,8 +38,8 @@ private val Light = lightColorScheme(
     onSurfaceVariant = Color(0xFF5B6170),
     outline = Color(0xFFD5D8E0),
     outlineVariant = Color(0xFFE4E6EC),
-    secondaryContainer = Color(0xFFE4E9FF),
-    onSecondaryContainer = Color(0xFF1B2A8A),
+    secondaryContainer = Color(0xFFE7EEFF),
+    onSecondaryContainer = Color(0xFF1240B8),
 )
 
 private val Dark = darkColorScheme(

@@ -66,7 +66,7 @@ object KobboApi {
 
     suspend fun home(): HomeResponse = json.decodeFromString(get(url("api/home")))
 
-    suspend fun search(q: String, page: Int = 1, ask: Boolean = false, entity: String? = null): SearchResponse =
+    suspend fun search(q: String, page: Int = 1, ask: Boolean = false, entity: String? = null, period: String? = null): SearchResponse =
         json.decodeFromString(
             get(
                 url(
@@ -75,6 +75,7 @@ object KobboApi {
                     "page" to page.takeIf { it > 1 }?.toString(),
                     "ia" to if (ask) "1" else null,
                     "e" to entity,
+                    "when" to period,
                 ),
             ),
         )

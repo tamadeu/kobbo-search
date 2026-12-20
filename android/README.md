@@ -9,7 +9,26 @@ search.kobbo.com.br.
 - **Widget** de barra de busca e **atalhos** ao segurar o ícone (Buscar, Perguntar, Voz).
 - **Busca pelo sistema**: aparece em "Compartilhar" e no menu ao selecionar texto.
 - Resultados abrem no navegador do usuário (**Custom Tabs**).
-- Buscas recentes ficam só no aparelho.
+- Buscas recentes ficam só no aparelho (aba **Histórico**).
+
+### Tela inicial
+
+- Saudação com o nome da pessoa (perguntado uma vez; tocar no avatar muda). Fica no aparelho.
+- **Atalhos**: Modo IA (resumo com IA), Notícias (só páginas da última semana), Governo
+  (`site:gov.br`) e Wikipédia.
+- **Clima** pelo Open-Meteo (dados abertos, sem chave) com a localização aproximada, pedida
+  só quando a pessoa toca no card. Guardado por 30 minutos.
+- Cards **Continuar** (última busca) e **Em alta** (buscas populares do servidor).
+- **Explorar por tema**: fotos do Unsplash carregadas pela internet. Se a foto não carregar,
+  o card fica com ícone e cor. O servidor pode trocar a lista com `$DATA_DIR/themes.json`:
+
+  ```json
+  [{"label": "Viagens", "query": "destinos de viagem no Brasil", "icon": "travel",
+    "image": "https://…/foto.jpg"}]
+  ```
+
+  Ícones: `travel`, `food`, `tech`, `movies`, `learn`, `work`, `music`, `nature`, `home`,
+  `sports`, `news`.
 
 ## Build
 

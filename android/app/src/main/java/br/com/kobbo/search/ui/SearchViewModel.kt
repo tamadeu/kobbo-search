@@ -10,7 +10,10 @@ import br.com.kobbo.search.data.EntitySummary
 import br.com.kobbo.search.data.Hit
 import br.com.kobbo.search.data.HomeResponse
 import br.com.kobbo.search.data.KobboApi
+import br.com.kobbo.search.data.Profile
 import br.com.kobbo.search.data.Recent
+import br.com.kobbo.search.data.Weather
+import br.com.kobbo.search.data.WeatherNow
 import br.com.kobbo.search.data.Recents
 import br.com.kobbo.search.data.SearchResponse
 import kotlinx.coroutines.Job
@@ -31,6 +34,8 @@ data class AnswerState(
 data class ResultsState(
     val query: String,
     val ask: Boolean,
+    /** filtro de período (dia, semana, mes, ano) */
+    val period: String? = null,
     /** primeira página (ficha, correção, relacionadas, modo do resumo) */
     val first: SearchResponse? = null,
     val hits: List<Hit> = emptyList(),
@@ -51,11 +56,28 @@ data class UiState(
     val recents: List<Recent> = emptyList(),
     val results: ResultsState? = null,
     val suggestions: List<String> = emptyList(),
+    /** nome para a saudação (vazio = só "Olá") */
+    val name: String = "",
+    /** mostrar a pergunta do nome (só na primeira vez) */
+    val askName: Boolean = false,
+    val weather: WeatherNow? = null,
+    val weatherLoading: Boolean = false,
+    val weatherAllowed: Boolean = false,
 )
 
 class SearchViewModel(app: Application) : AndroidViewModel(app) {
     private val recentsStore = Recents(app)
-    private val _state = MutableStateFlow(UiState(recents = recentsStore.load()))
+    private val profile = Profile(app)
+    private val weatherStore = Weather(app)
+    private val _state = MutableStateFlow(
+        UiState(
+            recents = recentsStore.load(),
+            name = profile.name,
+            askName = !profile.asked,
+            weather = weatherStore.cached(),
+            weatherAllowed = weatherStore.hasPermission(),
+        ),
+    )
     val state: StateFlow<UiState> = _state
 
     private var searchJob: Job? = null
@@ -65,6 +87,27 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         loadHome()
+        if (weatherStore.hasPermission()) loadWeather()
+    }
+
+    fun setName(name: String) {
+        profile.name = name
+        _state.update { it.copy(name = profile.name, askName = false) }
+    }
+
+    fun dismissNameAsk() {
+        profile.asked = true
+        _state.update { it.copy(askName = false) }
+    }
+
+    /** Clima do card da tela inicial (depois da permissão de localização). */
+    fun loadWeather(force: Boolean = false) {
+        if (_state.value.weatherLoading) return
+        _state.update { it.copy(weatherLoading = true, weatherAllowed = weatherStore.hasPermission()) }
+        viewModelScope.launch {
+            val w = runCatching { weatherStore.load(force) }.getOrNull()
+            _state.update { it.copy(weather = w ?: it.weather, weatherLoading = false) }
+        }
     }
 
     fun loadHome() {
@@ -76,15 +119,15 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Nova busca (ou a mesma com outro modo). `entity` força a ficha de uma entidade. */
-    fun search(raw: String, ask: Boolean, entity: String? = null) {
+    fun search(raw: String, ask: Boolean, entity: String? = null, period: String? = null) {
         val q = raw.trim()
         if (q.isEmpty()) return
         searchJob?.cancel()
         answerJob?.cancel()
         summaryJob?.cancel()
-        _state.update { it.copy(results = ResultsState(query = q, ask = ask), suggestions = emptyList()) }
+        _state.update { it.copy(results = ResultsState(query = q, ask = ask, period = period), suggestions = emptyList()) }
         searchJob = viewModelScope.launch {
-            runCatching { KobboApi.search(q, 1, ask, entity) }
+            runCatching { KobboApi.search(q, 1, ask, entity, period) }
                 .onSuccess { r ->
                     if (r.hits.isNotEmpty()) _state.update { it.copy(recents = recentsStore.add(q)) }
                     updateResults { it.copy(first = r, hits = r.hits, page = r.page, pages = r.pages, loading = false) }
@@ -97,7 +140,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retry() {
         val r = _state.value.results ?: return
-        search(r.query, r.ask)
+        search(r.query, r.ask, period = r.period)
     }
 
     fun loadMore() {
@@ -105,7 +148,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         if (!r.canLoadMore) return
         updateResults { it.copy(loadingMore = true) }
         viewModelScope.launch {
-            runCatching { KobboApi.search(r.query, r.page + 1, r.ask) }
+            runCatching { KobboApi.search(r.query, r.page + 1, r.ask, period = r.period) }
                 .onSuccess { next ->
                     updateResults { cur ->
                         val seen = cur.hits.mapTo(HashSet()) { h -> h.url }

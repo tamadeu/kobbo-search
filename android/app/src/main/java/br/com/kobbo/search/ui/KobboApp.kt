@@ -27,7 +27,20 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -59,6 +72,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import br.com.kobbo.search.data.KobboApi
 import kotlinx.coroutines.flow.distinctUntilChanged
 
+/** Abas da barra de baixo que trocam de tela (Buscar e IA só focam a busca no início). */
+enum class Tab { Home, History }
+
 /** Pedido vindo de fora da tela: atalho, widget, "Compartilhar", seleção de texto. */
 sealed interface Launch {
     data class Query(val text: String, val ask: Boolean = false) : Launch
@@ -78,17 +94,58 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
     var field by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     var ask by rememberSaveable { mutableStateOf(false) }
     var focused by remember { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(Tab.Home) }
+    var filter by rememberSaveable { mutableStateOf<QuickFilter?>(null) }
+    var editingName by remember { mutableStateOf(false) }
+    val homeScroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     val results = state.results
     val askEnabled = results?.first?.answer?.enabled ?: state.home?.answer_enabled ?: false
 
-    fun submit(text: String, mode: Boolean = ask) {
-        val q = text.trim()
+    fun submit(text: String, mode: Boolean = ask, f: QuickFilter? = filter) {
+        var q = text.trim()
         if (q.isEmpty()) return
+        // atalho de site: vai visível na busca (dá para ver e apagar)
+        val site = f?.site
+        if (site != null && !q.contains("site:", ignoreCase = true)) q = "$q site:$site"
         field = TextFieldValue(q, TextRange(q.length))
         ask = mode
-        vm.search(q, mode)
+        vm.search(q, mode, period = f?.period)
         focusManager.clearFocus()
         keyboard?.hide()
+    }
+
+    fun goHome() {
+        vm.goHome()
+        field = TextFieldValue("")
+        filter = null
+        tab = Tab.Home
+    }
+
+    /** Volta ao topo do início e abre o teclado na busca. */
+    fun focusSearch(mode: Boolean) {
+        if (results != null) goHome()
+        tab = Tab.Home
+        ask = mode
+        scope.launch {
+            // vindo dos resultados, o campo do início ainda vai ser montado
+            kotlinx.coroutines.delay(60)
+            homeScroll.animateScrollTo(0)
+            runCatching { focus.requestFocus() }
+            keyboard?.show()
+        }
+    }
+
+    val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) vm.loadWeather(force = true)
+    }
+    fun onWeather() {
+        val w = state.weather
+        when {
+            w != null && w.city.isNotBlank() -> submit("previsão do tempo ${w.city}", false, null)
+            state.weatherAllowed -> vm.loadWeather(force = true)
+            else -> locationPermission.launch(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
     }
 
     val voiceAvailable = remember {
@@ -113,8 +170,7 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
         when (launch) {
             is Launch.Query -> submit(launch.text, launch.ask)
             is Launch.Focus -> {
-                vm.goHome()
-                field = TextFieldValue("")
+                goHome()
                 ask = launch.ask
                 focus.requestFocus()
                 keyboard?.show()
@@ -125,16 +181,31 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
         if (launch != null) onLaunchHandled()
     }
 
-    BackHandler(enabled = results != null || focused) {
+    BackHandler(enabled = results != null || focused || tab != Tab.Home) {
         if (focused && state.suggestions.isNotEmpty()) {
             vm.clearSuggestions()
             focusManager.clearFocus()
         } else if (results != null) {
-            vm.goHome()
-            field = TextFieldValue("")
-        } else {
+            goHome()
+        } else if (focused) {
             focusManager.clearFocus()
+        } else {
+            tab = Tab.Home
         }
+    }
+
+    if (state.askName || editingName) {
+        NameDialog(
+            initial = state.name,
+            onSave = {
+                vm.setName(it)
+                editingName = false
+            },
+            onDismiss = {
+                if (state.askName) vm.dismissNameAsk()
+                editingName = false
+            },
+        )
     }
 
     val bar: @Composable (Modifier) -> Unit = { m ->
@@ -159,32 +230,64 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                 if (!it) vm.clearSuggestions()
             },
             modifier = m,
-            onBack = if (results != null) {
-                {
-                    vm.goHome()
-                    field = TextFieldValue("")
-                }
-            } else null,
+            onBack = if (results != null) ({ goHome() }) else null,
+            showModes = results != null,
         )
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
             if (results == null) {
-                // início
                 Column(
-                    Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).imePadding(),
+                    Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(homeScroll).padding(horizontal = 20.dp).imePadding(),
                 ) {
-                    Logo(Modifier.padding(top = 20.dp, bottom = 36.dp))
-                    Text(currentGreeting(), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                    Text("O que você quer encontrar hoje?", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(top = 4.dp, bottom = 20.dp))
-                    bar(Modifier.fillMaxWidth())
-                    HomeContent(
-                        state = state,
-                        onSearch = { submit(it, false) },
-                        onRemoveRecent = vm::removeRecent,
-                        onClearRecents = vm::clearRecents,
-                        onOpenBot = { openUrl(context, "${KobboApi.base}bot", toolbar) },
+                    if (tab == Tab.Home) {
+                        HomeHeader(state.name) { editingName = true }
+                        Greeting(state.name)
+                        bar(Modifier.fillMaxWidth())
+                        HomeContent(
+                            state = state,
+                            askEnabled = askEnabled,
+                            ask = ask,
+                            filter = filter,
+                            onToggleAsk = { ask = !ask },
+                            onFilter = { f ->
+                                if (field.text.isNotBlank()) {
+                                    submit(field.text, ask, f)
+                                } else {
+                                    filter = if (filter == f) null else f
+                                    focusSearch(ask)
+                                }
+                            },
+                            onTryAi = { focusSearch(true) },
+                            onSearch = { submit(it, false, null) },
+                            onWeather = ::onWeather,
+                            onOpenBot = { openUrl(context, "${KobboApi.base}bot", toolbar) },
+                        )
+                    } else {
+                        HistoryContent(
+                            recents = state.recents,
+                            onSearch = { submit(it, false, null) },
+                            onRemove = vm::removeRecent,
+                            onClear = vm::clearRecents,
+                        )
+                    }
+                    Spacer(Modifier.height(96.dp))
+                }
+                if (!focused) {
+                    BottomNav(
+                        tab = tab,
+                        ask = ask,
+                        askEnabled = askEnabled,
+                        onHome = {
+                            tab = Tab.Home
+                            ask = false
+                            scope.launch { homeScroll.animateScrollTo(0) }
+                        },
+                        onSearch = { focusSearch(false) },
+                        onAi = { focusSearch(true) },
+                        onHistory = { tab = Tab.History },
+                        modifier = Modifier.align(Alignment.BottomCenter),
                     )
                 }
             } else {
@@ -199,6 +302,16 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                                 }
                             }
                             bar(Modifier.fillMaxWidth())
+                            results.period?.let {
+                                FilterChip(
+                                    selected = true,
+                                    onClick = { submit(results.query, results.ask, null) },
+                                    label = { Text("Notícias da última semana") },
+                                    trailingIcon = { Icon(Icons.Default.Close, "Tirar o filtro", Modifier.size(16.dp)) },
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
                         }
                     },
                     onRetry = vm::retry,
@@ -219,6 +332,51 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                 )
             }
         }
+    }
+}
+
+/** Barra de baixo flutuante, como no layout. */
+@Composable
+private fun BottomNav(
+    tab: Tab,
+    ask: Boolean,
+    askEnabled: Boolean,
+    onHome: () -> Unit,
+    onSearch: () -> Unit,
+    onAi: () -> Unit,
+    onHistory: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(34.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        shadowElevation = 10.dp,
+        modifier = modifier.widthIn(max = 600.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().height(72.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            NavItem("Início", if (tab == Tab.Home) Icons.Filled.Home else Icons.Outlined.Home, tab == Tab.Home && !ask, onHome, Modifier.weight(1f))
+            NavItem("Buscar", Icons.Outlined.Search, false, onSearch, Modifier.weight(1f))
+            if (askEnabled) NavItem("IA", Icons.Outlined.AutoAwesome, tab == Tab.Home && ask, onAi, Modifier.weight(1f))
+            NavItem("Histórico", Icons.Outlined.History, tab == Tab.History, onHistory, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    val color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        modifier
+            .height(60.dp)
+            .clip(RoundedCornerShape(28.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, null, Modifier.size(26.dp), tint = color)
+        Spacer(Modifier.height(2.dp))
+        Text(label, style = MaterialTheme.typography.labelLarge, color = color, maxLines = 1)
     }
 }
 

@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- clima da tela inicial: só a região aproximada, pedida quando a pessoa toca no card -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <!-- para saber se há reconhecimento de voz e navegador com Custom Tabs (Android 11+) -->
     <queries>

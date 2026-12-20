@@ -18,6 +18,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NorthWest
@@ -61,27 +62,33 @@ fun SearchBar(
     onFocus: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
+    /** mostra Buscar/Perguntar abaixo (na tela de resultados; no início o Modo IA fica nos atalhos) */
+    showModes: Boolean = true,
 ) {
     Column(modifier) {
         Surface(
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(30.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            shadowElevation = 2.dp,
+            border = androidx.compose.foundation.BorderStroke(
+                1.5.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = if (ask) 0.9f else 0.55f),
+            ),
+            shadowElevation = 3.dp,
             tonalElevation = 0.dp,
         ) {
             Column {
                 Row(
-                    Modifier.fillMaxWidth().height(56.dp).padding(start = 4.dp, end = 4.dp),
+                    Modifier.fillMaxWidth().height(60.dp).padding(start = 6.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (onBack != null) {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Voltar ao início") }
                     } else {
                         Icon(
-                            Icons.Default.Search,
+                            if (ask) Icons.Default.AutoAwesome else Icons.Default.Search,
                             null,
-                            Modifier.padding(start = 12.dp, end = 4.dp).size(22.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Modifier.padding(start = 14.dp, end = 4.dp).size(26.dp),
+                            tint = if (ask) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         )
                     }
                     BasicTextField(
@@ -100,7 +107,7 @@ fun SearchBar(
                         decorationBox = { inner ->
                             if (value.text.isEmpty()) {
                                 Text(
-                                    if (ask) "Faça uma pergunta…" else "Pesquise ou pergunte…",
+                                    if (ask) "Pergunte ao Modo IA…" else "O que você quer encontrar?",
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -115,7 +122,9 @@ fun SearchBar(
                         }) { Icon(Icons.Default.Close, "Limpar") }
                     }
                     if (onVoice != null) {
-                        IconButton(onClick = onVoice) { Icon(Icons.Default.Mic, "Buscar por voz") }
+                        IconButton(onClick = onVoice) {
+                            Icon(Icons.Default.Mic, "Buscar por voz", tint = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
                 if (suggestions.isNotEmpty()) {
@@ -140,7 +149,7 @@ fun SearchBar(
                 }
             }
         }
-        if (askEnabled) {
+        if (askEnabled && showModes) {
             Row(Modifier.padding(top = 10.dp, start = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ModeChip("Buscar", !ask) { onAskChange(false) }
                 ModeChip("Perguntar", ask) { onAskChange(true) }
@@ -164,23 +173,18 @@ private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
-/** Símbolo + "kobbo search", como no site. */
+/** Símbolo no quadrado azul + "Kobbo", como no cabeçalho do início. */
 @Composable
 fun Logo(modifier: Modifier = Modifier, small: Boolean = false) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        androidx.compose.foundation.Image(
-            painter = androidx.compose.ui.res.painterResource(br.com.kobbo.search.R.drawable.ic_mark),
-            contentDescription = null,
-            modifier = Modifier.size(if (small) 24.dp else 30.dp),
-        )
-        Spacer(Modifier.width(8.dp))
+        BrandMark(if (small) 30.dp else 40.dp)
+        Spacer(Modifier.width(10.dp))
         Text(
-            "kobbo",
-            style = (if (small) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall),
+            "Kobbo",
+            style = (if (small) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+                .copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
             color = MaterialTheme.colorScheme.onSurface,
         )
-        Spacer(Modifier.width(6.dp))
-        Text("search", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
