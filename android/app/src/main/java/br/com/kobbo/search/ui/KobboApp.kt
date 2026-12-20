@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -83,6 +85,7 @@ sealed interface Launch {
     data object Voice : Launch
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -100,6 +103,12 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
     var editingName by remember { mutableStateOf(false) }
     val homeScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
+    // o teclado decide se a barra de baixo aparece (o foco pode ficar no campo depois que o
+    // teclado fecha, e a barra sumia)
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(imeVisible) {
+        if (!imeVisible) focusManager.clearFocus()
+    }
     val results = state.results
     val askEnabled = results?.first?.answer?.enabled ?: state.home?.answer_enabled ?: false
 
@@ -275,7 +284,7 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                     }
                     Spacer(Modifier.height(84.dp))
                 }
-                if (!focused) {
+                if (!imeVisible) {
                     BottomNav(
                         tab = tab,
                         ask = ask,

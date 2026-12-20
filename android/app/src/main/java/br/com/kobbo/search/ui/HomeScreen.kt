@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -259,9 +261,10 @@ fun HomeContent(
             AiPromoCard(onTryAi)
         }
 
-        // cards de informação
+        // cards de informação: todos com a altura do mais alto (cresce com a fonte do sistema)
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 14.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).height(IntrinsicSize.Min)
+                .padding(top = 14.dp, bottom = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             WeatherCard(state.weather, state.weatherLoading, state.weatherAllowed, onWeather)
@@ -449,7 +452,7 @@ private val InfoH = 84.dp
 
 @Composable
 private fun InfoCard(title: String, icon: ImageVector, onClick: () -> Unit, body: @Composable () -> Unit) {
-    SoftCard(Modifier.width(InfoW).height(InfoH), onClick = onClick) {
+    SoftCard(Modifier.width(InfoW).heightIn(min = InfoH).fillMaxHeight(), onClick = onClick) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
@@ -464,7 +467,7 @@ private fun InfoCard(title: String, icon: ImageVector, onClick: () -> Unit, body
 
 @Composable
 private fun WeatherCard(w: WeatherNow?, loading: Boolean, allowed: Boolean, onClick: () -> Unit) {
-    SoftCard(Modifier.width(InfoW + 20.dp).height(InfoH), onClick = onClick) {
+    SoftCard(Modifier.width(InfoW + 20.dp).heightIn(min = InfoH).fillMaxHeight(), onClick = onClick) {
         Column(Modifier.padding(12.dp)) {
             Text(
                 w?.city?.takeIf { it.isNotBlank() } ?: "Clima",
@@ -474,19 +477,20 @@ private fun WeatherCard(w: WeatherNow?, loading: Boolean, allowed: Boolean, onCl
             )
             Spacer(Modifier.height(4.dp))
             when {
-                w != null -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    WeatherIcon(w, Modifier.size(28.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Column {
+                w != null -> Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        WeatherIcon(w, Modifier.size(26.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text("${w.tempC}°", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 20.sp))
-                        Text(
-                            "${w.label} · ${w.humidity}%",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
                     }
+                    Text(
+                        "${w.label} · ${w.humidity}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
                 }
                 loading -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 else -> Row(verticalAlignment = Alignment.CenterVertically) {
