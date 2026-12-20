@@ -105,6 +105,7 @@ export default function DebugPage() {
                     <span>cliques ×{n2(h.click_boost)}</span>
                     <span>qualidade {n2(h.quality ?? null)}</span>
                     <span>idioma {h.lang || '—'}</span>
+                    <span>reranker {n2(h.rerank ?? null)}</span>
                   </div>
                 </li>
               ))}
@@ -124,6 +125,7 @@ export default function DebugPage() {
                     <TableHead className="text-right">Cliques</TableHead>
                     <TableHead className="text-right">Qualidade</TableHead>
                     <TableHead>Idioma</TableHead>
+                    <TableHead className="text-right">Reranker</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -153,6 +155,7 @@ export default function DebugPage() {
                       <TableCell className="text-right tabular-nums">×{n2(h.click_boost)}</TableCell>
                       <TableCell className="text-right tabular-nums">{n2(h.quality ?? null)}</TableCell>
                       <TableCell className="text-muted-foreground">{h.lang || '—'}</TableCell>
+                      <TableCell className="text-right tabular-nums">{n2(h.rerank ?? null)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

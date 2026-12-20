@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_min_sim: Option<f32>,
+    /// reranker ligado/desligado pelo admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<bool>,
 }
 
 pub const FILE: &str = "settings.json";
@@ -42,6 +45,7 @@ mod tests {
         assert_eq!(load(d.path()), Settings::default());
         let s = Settings {
             semantic_min_sim: Some(0.83),
+            rerank: Some(false),
         };
         save(d.path(), &s).unwrap();
         assert_eq!(load(d.path()), s);

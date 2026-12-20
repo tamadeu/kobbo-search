@@ -50,6 +50,8 @@ pub struct Crawler {
     rank_running: AtomicBool,
     pub semantic: Arc<OnceLock<Arc<Semantic>>>,
     semantic_status: RwLock<String>,
+    pub reranker: Arc<OnceLock<Arc<crate::rerank::Reranker>>>,
+    rerank_status: RwLock<String>,
     pub vocab: Arc<Vocab>,
     pub dates: Arc<crate::pubdate::PubDates>,
     pub quality: Arc<crate::quality::QualityIndex>,
@@ -111,6 +113,7 @@ pub struct CrawlerStats {
     pub blocked_hosts: usize,
     pub rank_running: bool,
     pub semantic_status: String,
+    pub rerank_status: String,
     pub vectors: u64,
     pub embedded: u64,
     pub embed_queue: u64,
@@ -179,6 +182,7 @@ impl Crawler {
         let ch = ClickHouse::start(&cfg.clickhouse, http.clone());
         let robots = RobotsCache::new(cfg.robots_agent.clone());
         let semantic_on = cfg.semantic.semantic;
+        let rerank_on = cfg.semantic.rerank;
         let s3 = crate::s3::client(&cfg.s3).unwrap_or(None);
         let vocab_path = cfg.storage.vocab_path();
         let dates_path = cfg.storage.pubdates_path();
@@ -217,6 +221,12 @@ impl Crawler {
             } else {
                 "desligada".into()
             }),
+            reranker: Arc::new(OnceLock::new()),
+            rerank_status: RwLock::new(if rerank_on {
+                "aguardando".into()
+            } else {
+                "desligado".into()
+            }),
             vocab: Arc::new(Vocab::load(vocab_path)),
             dates: Arc::new(crate::pubdate::PubDates::load(dates_path)),
             quality: Arc::new(crate::quality::QualityIndex::load(quality_path)),
@@ -228,6 +238,53 @@ impl Crawler {
             s3,
             cpu: Arc::new(Semaphore::new(crate::cpu_count())),
         }))
+    }
+
+    // ---------- reranker ----------
+
+    /// Baixa/carrega o reranker em segundo plano; até lá a busca sai sem ele.
+    fn spawn_reranker(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let set_status = |s: &str| *self.rerank_status.write().unwrap() = s.to_owned();
+            let sc = self.cfg.semantic.clone();
+            let dir = self.cfg.storage.models_path().join(sc.rerank_dir_name());
+            set_status("baixando modelo");
+            if let Err(e) = crate::rerank::ensure_model(&dir, &sc.rerank_url()).await {
+                warn!("modelo do reranker: {e:#}");
+                set_status(&format!("erro ao baixar o modelo: {e}"));
+                return;
+            }
+            set_status("carregando modelo");
+            let on = crate::settings::load(&self.cfg.storage.data_dir)
+                .rerank
+                .unwrap_or(true);
+            let (top, max_tokens, weight) = (sc.rerank_top, sc.rerank_max_tokens, sc.rerank_weight);
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::rerank::Reranker::load(&dir, max_tokens, top, weight)
+            })
+            .await;
+            match loaded {
+                Ok(Ok(r)) => {
+                    r.set_enabled(on);
+                    let _ = self.reranker.set(Arc::new(r));
+                    set_status(if on { "pronto" } else { "desligado no admin" });
+                    info!(top, ligado = on, "reranker pronto");
+                }
+                Ok(Err(e)) => {
+                    warn!("carregando reranker: {e:#}");
+                    set_status(&format!("erro: {e}"));
+                }
+                Err(e) => set_status(&format!("erro: {e}")),
+            }
+        });
+    }
+
+    pub fn rerank_status(&self) -> String {
+        self.rerank_status.read().unwrap().clone()
+    }
+
+    pub fn set_rerank_status(&self, s: &str) {
+        *self.rerank_status.write().unwrap() = s.to_owned();
     }
 
     // ---------- busca semântica ----------
@@ -480,6 +537,7 @@ impl Crawler {
             blocked_hosts: self.blocked.read().unwrap().len(),
             rank_running: self.rank_running.load(Ordering::Relaxed),
             semantic_status: self.semantic_status.read().unwrap().clone(),
+            rerank_status: self.rerank_status.read().unwrap().clone(),
             vectors: self
                 .semantic
                 .get()
@@ -712,6 +770,7 @@ impl Crawler {
             .with_dates(self.dates.clone())
             .with_quality(self.quality.clone())
             .with_langs(self.langs.clone())
+            .with_reranker(self.reranker.clone())
             .with_synonyms(Arc::new(crate::synonyms::Synonyms::load(
                 self.cfg.storage.synonyms_path(),
             ))),
@@ -812,6 +871,9 @@ impl Crawler {
 
         if self.cfg.semantic.semantic {
             self.clone().spawn_semantic();
+        }
+        if self.cfg.semantic.rerank {
+            self.clone().spawn_reranker();
         }
 
         // grava vocabulário e vetores de tempos em tempos

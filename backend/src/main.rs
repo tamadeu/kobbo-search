@@ -16,6 +16,7 @@ mod quality;
 mod query;
 mod rank;
 mod ratelimit;
+mod rerank;
 mod robots;
 mod s3;
 mod server;

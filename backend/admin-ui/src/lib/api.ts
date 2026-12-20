@@ -135,6 +135,7 @@ export type Hit = {
   click_boost: number
   quality?: number | null
   lang?: string | null
+  rerank?: number | null
   published?: number | null
 }
 
@@ -173,13 +174,26 @@ export type EvalRun = {
   coverage: number | null
   min_sim: number | null
 }
-export type EvalRunDetail = EvalRun & { per_query: { query: string; ndcg: number; judged_top: number }[] }
+export type EvalRunDetail = EvalRun & {
+  ndcg_without_rerank?: number | null
+  per_query: { query: string; ndcg: number; judged_top: number }[]
+}
+export type RerankInfo = {
+  status: string
+  loaded: boolean
+  enabled: boolean
+  top: number | null
+  runs: number
+  avg_ms: number | null
+  skipped_busy: number
+}
 export type EvalOverview =
   | { enabled: false }
   | {
       enabled: true
       min_sim: number | null
       can_set_min_sim: boolean
+      rerank: RerankInfo
       judgments: number
       queries: number
       calibration: {

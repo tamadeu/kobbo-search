@@ -585,6 +585,27 @@ impl Monitor {
                 "gauge",
                 h.iter().sum::<usize>() as f64,
             );
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                g(
+                    "kobbo_rerank_runs_total",
+                    "Reranqueamentos feitos",
+                    "counter",
+                    crate::rerank::RUNS.load(Relaxed) as f64,
+                );
+                g(
+                    "kobbo_rerank_skipped_busy_total",
+                    "Buscas que saíram sem reranker porque ele estava ocupado",
+                    "counter",
+                    crate::rerank::SKIPPED_BUSY.load(Relaxed) as f64,
+                );
+                g(
+                    "kobbo_rerank_ms_total",
+                    "Tempo total gasto pelo reranker (ms)",
+                    "counter",
+                    crate::rerank::MS_TOTAL.load(Relaxed) as f64,
+                );
+            }
             let langs = st.search.langs.counts();
             let pt = langs
                 .iter()

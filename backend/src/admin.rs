@@ -136,6 +136,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/api/eval/judge", post(eval_judge))
         .route("/admin/api/eval/run", post(eval_run))
         .route("/admin/api/eval/min_sim", post(eval_min_sim))
+        .route("/admin/api/eval/rerank", post(eval_rerank))
         .route("/admin/api/synonyms", get(synonyms_get).put(synonyms_put))
         .route("/admin/api/synonyms/test", get(synonyms_test))
         .route("/admin", get(spa_index))
@@ -711,6 +712,7 @@ async fn eval_overview(State(st): State<AppState>, headers: HeaderMap) -> Respon
         "enabled": true,
         "min_sim": st.search.semantic_min_sim().map(round3),
         "can_set_min_sim": st.crawler.is_some() && st.search.semantic_min_sim().is_some(),
+        "rerank": rerank_info(&st),
         "judgments": judgments.len(),
         "queries": queries,
         "calibration": crate::eval::calibrate(&judgments),
@@ -845,6 +847,67 @@ async fn eval_run(State(st): State<AppState>, headers: HeaderMap) -> Response {
         Ok(r) => no_store(serde_json::to_value(r).unwrap_or_default()),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
+}
+
+fn rerank_info(st: &AppState) -> serde_json::Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    let runs = crate::rerank::RUNS.load(Relaxed);
+    let ms = crate::rerank::MS_TOTAL.load(Relaxed);
+    let skipped = crate::rerank::SKIPPED_BUSY.load(Relaxed);
+    let status = st
+        .crawler
+        .as_ref()
+        .map(|c| c.rerank_status())
+        .unwrap_or_else(|| "indisponível".into());
+    let r = st.search.reranker.get();
+    json!({
+        "status": status,
+        "loaded": r.is_some(),
+        "enabled": r.is_some_and(|r| r.enabled()),
+        "top": r.map(|r| r.top),
+        "runs": runs,
+        "avg_ms": (runs > 0).then(|| ms / runs),
+        "skipped_busy": skipped,
+    })
+}
+
+#[derive(Deserialize)]
+struct RerankBody {
+    enabled: bool,
+}
+
+/// Liga/desliga o reranker na hora e grava em settings.json.
+async fn eval_rerank(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RerankBody>,
+) -> Response {
+    require!(st, headers);
+    let (Some(c), Some(r)) = (st.crawler.as_ref(), st.search.reranker.get()) else {
+        return err(StatusCode::CONFLICT, "o reranker não está carregado");
+    };
+    let dir = c.data_dir().to_path_buf();
+    let on = b.enabled;
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut s = crate::settings::load(&dir);
+        s.rerank = Some(on);
+        crate::settings::save(&dir, &s)
+    })
+    .await;
+    if let Ok(Err(e)) | Err(e) = saved.map_err(anyhow::Error::from) {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("gravando settings.json: {e:#}"),
+        );
+    }
+    r.set_enabled(on);
+    c.set_rerank_status(if on { "pronto" } else { "desligado no admin" });
+    info!(ligado = on, "reranker alterado no admin");
+    no_store(json!({
+        "ok": true,
+        "message": if on { "Reranker ligado." } else { "Reranker desligado." },
+        "rerank": rerank_info(&st),
+    }))
 }
 
 #[derive(Deserialize)]

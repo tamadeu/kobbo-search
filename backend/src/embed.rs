@@ -327,34 +327,46 @@ pub fn passage_text(title: &str, description: &str, body: &str) -> String {
 /// Garante os arquivos do modelo em `dir`, baixando de `base_url` o que faltar.
 pub async fn ensure_model(dir: &Path, base_url: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
+    for f in MODEL_FILES {
+        if !fetch_file(dir, base_url, f).await? {
+            bail!("{f} não existe em {base_url}");
+        }
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Baixa `name` de `base_url` para `dir`, se ainda não estiver lá. `false` quando o arquivo
+/// não existe no servidor (404).
+pub async fn fetch_file(dir: &Path, base_url: &str, name: &str) -> Result<bool> {
+    let dest = dir.join(name);
+    if dest.exists() {
+        return Ok(true);
+    }
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(1800))
         .build()?;
-    for f in MODEL_FILES {
-        let dest = dir.join(f);
-        if dest.exists() {
-            continue;
-        }
-        let url = format!("{}/{f}", base_url.trim_end_matches('/'));
-        info!(%url, "baixando arquivo do modelo de embeddings");
-        let mut resp = http.get(&url).send().await?;
-        if !resp.status().is_success() {
-            bail!("baixando {url}: HTTP {}", resp.status());
-        }
-        let tmp = dir.join(format!("{f}.part"));
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        let mut total = 0u64;
-        while let Some(chunk) = resp.chunk().await? {
-            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
-            total += chunk.len() as u64;
-        }
-        tokio::io::AsyncWriteExt::flush(&mut file).await?;
-        drop(file);
-        tokio::fs::rename(&tmp, &dest).await?;
-        info!(arquivo = f, mb = total / 1_048_576, "baixado");
+    let url = format!("{}/{name}", base_url.trim_end_matches('/'));
+    info!(%url, "baixando arquivo de modelo");
+    let mut resp = http.get(&url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
     }
-    Ok(dir.to_path_buf())
+    if !resp.status().is_success() {
+        bail!("baixando {url}: HTTP {}", resp.status());
+    }
+    let tmp = dir.join(format!("{name}.part"));
+    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut total = 0u64;
+    while let Some(chunk) = resp.chunk().await? {
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+        total += chunk.len() as u64;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
+    drop(file);
+    tokio::fs::rename(&tmp, &dest).await?;
+    info!(arquivo = name, mb = total / 1_048_576, "baixado");
+    Ok(true)
 }
 
 #[cfg(test)]

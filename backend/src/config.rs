@@ -361,6 +361,28 @@ pub struct SemanticConfig {
     /// Similaridade mínima (cosseno) para um resultado semântico entrar
     #[arg(long, env = "SEMANTIC_MIN_SIM", default_value_t = 0.85)]
     pub semantic_min_sim: f32,
+    /// Reranker (cross-encoder) reordenando o topo. Desligue com RERANK=false
+    #[arg(long, env = "RERANK", default_value_t = true, action = clap::ArgAction::Set)]
+    pub rerank: bool,
+    /// Modelo do reranker (XLM-RoBERTa com uma saída, formato Hugging Face)
+    #[arg(
+        long,
+        env = "RERANK_MODEL",
+        default_value = "unicamp-dl/mMiniLM-L6-v2-pt-v2"
+    )]
+    pub rerank_model: String,
+    /// De onde baixar os arquivos do reranker (padrão: Hugging Face)
+    #[arg(long, env = "RERANK_MODEL_URL")]
+    pub rerank_model_url: Option<String>,
+    /// Quantos resultados do topo o reranker reordena (cada um custa uma passada do modelo)
+    #[arg(long, env = "RERANK_TOP", default_value_t = 10)]
+    pub rerank_top: usize,
+    /// Tokens por par busca + página no reranker
+    #[arg(long, env = "RERANK_MAX_TOKENS", default_value_t = 128)]
+    pub rerank_max_tokens: usize,
+    /// Peso da ordem do reranker contra a ordem original (0 = desligado, 1 = igual)
+    #[arg(long, env = "RERANK_WEIGHT", default_value_t = 1.0)]
+    pub rerank_weight: f32,
 }
 
 impl SemanticConfig {
@@ -372,6 +394,15 @@ impl SemanticConfig {
     }
     pub fn model_dir_name(&self) -> String {
         self.embed_model.replace('/', "__")
+    }
+    pub fn rerank_url(&self) -> String {
+        self.rerank_model_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("https://huggingface.co/{}/resolve/main", self.rerank_model))
+    }
+    pub fn rerank_dir_name(&self) -> String {
+        self.rerank_model.replace('/', "__")
     }
 }
 

@@ -185,6 +185,8 @@ pub struct RunResult {
     /// proporção dos 10 primeiros resultados que têm nota (baixa = nota pouco confiável)
     pub coverage: Option<f64>,
     pub min_sim: Option<f32>,
+    /// a mesma nota sem o reranker (só quando ele está ligado): mostra se ele ajuda
+    pub ndcg_without_rerank: Option<f64>,
     /// as piores primeiro
     pub per_query: Vec<QueryScore>,
 }
@@ -210,12 +212,26 @@ pub async fn run(
         e.1.insert(j.url, j.grade);
     }
     let min_sim = search.semantic_min_sim();
-    let scores = tokio::task::spawn_blocking(move || {
+    let rerank_on = search.reranker.get().is_some_and(|r| r.enabled());
+    let (scores, without) = tokio::task::spawn_blocking(move || {
         let mut out = vec![];
+        let mut without = vec![];
         for (_, (query, grades)) in by_q {
             let Ok(r) = search.search(&query, 0, K) else {
                 continue;
             };
+            if rerank_on {
+                let opts = crate::index::SearchOpts {
+                    no_rerank: true,
+                    ..Default::default()
+                };
+                if let Ok(r0) = search.search_with(&query, 0, K, opts) {
+                    let u0: Vec<String> = r0.hits.into_iter().map(|h| h.url).collect();
+                    if let Some(n) = ndcg(&u0, &grades) {
+                        without.push(n);
+                    }
+                }
+            }
             let urls: Vec<String> = r.hits.into_iter().map(|h| h.url).collect();
             let judged_top = urls.iter().filter(|u| grades.contains_key(*u)).count();
             if let Some(n) = ndcg(&urls, &grades) {
@@ -229,9 +245,11 @@ pub async fn run(
                 ));
             }
         }
-        out
+        (out, without)
     })
     .await?;
+    let ndcg_without_rerank =
+        (!without.is_empty()).then(|| without.iter().sum::<f64>() / without.len() as f64);
     let n = scores.len();
     let ndcg_avg = (n > 0).then(|| scores.iter().map(|(s, _)| s.ndcg).sum::<f64>() / n as f64);
     let shown: usize = scores.iter().map(|(_, len)| *len).sum();
@@ -247,6 +265,7 @@ pub async fn run(
         ndcg: ndcg_avg,
         coverage,
         min_sim,
+        ndcg_without_rerank,
         per_query,
     };
     if let Some(nd) = res.ndcg {
@@ -270,6 +289,7 @@ pub async fn run(
         }
         info!(
             ndcg = format!("{nd:.3}"),
+            sem_reranker = res.ndcg_without_rerank.map(|v| format!("{v:.3}")),
             buscas = n,
             gatilho = trigger,
             "avaliação da busca"

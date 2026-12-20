@@ -13,9 +13,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts"
-import { Brain, ClipboardCheck, ExternalLink, Gauge, Loader2, RefreshCw, Search, SearchX, SlidersHorizontal } from "lucide-react"
+import { ArrowDownUp, Brain, ClipboardCheck, ExternalLink, Gauge, Loader2, RefreshCw, Search, SearchX, SlidersHorizontal } from "lucide-react"
 import { toast } from "sonner"
-import { api, type EvalHit, type EvalOverview, type EvalQuery, type EvalRunDetail } from "@/lib/api"
+import { api, type EvalHit, type EvalOverview, type EvalQuery, type EvalRunDetail, type RerankInfo } from "@/lib/api"
 import { cn, fmt } from "@/lib/utils"
 import { PageHeader } from "@/components/layout"
 import { StatCard } from "@/components/stat-card"
@@ -64,6 +64,15 @@ export default function EvalPage() {
       toast.success(r.message)
       qc.invalidateQueries({ queryKey: ["eval"] })
       qc.invalidateQueries({ queryKey: ["evalq"] })
+    },
+    onError: (e) => toast.error(e.message),
+  })
+
+  const toggleRerank = useMutation({
+    mutationFn: (enabled: boolean) => api.post<{ message: string }>("/eval/rerank", { enabled }),
+    onSuccess: (r) => {
+      toast.success(r.message)
+      qc.invalidateQueries({ queryKey: ["eval"] })
     },
     onError: (e) => toast.error(e.message),
   })
@@ -160,6 +169,14 @@ export default function EvalPage() {
         </div>
 
         <div className="min-w-0 space-y-4">
+          {e && (
+            <RerankCard
+              r={e.rerank}
+              last={e.last}
+              onToggle={(v) => toggleRerank.mutate(v)}
+              busy={toggleRerank.isPending}
+            />
+          )}
           {e && <CalibrationCard e={e} onApply={(v) => setMin.mutate(v)} busy={setMin.isPending} />}
           {e && e.runs.length > 0 && <HistoryCard runs={e.runs} />}
           {last && last.per_query.length > 0 && (
@@ -187,6 +204,69 @@ export default function EvalPage() {
         </div>
       </div>
     </>
+  )
+}
+
+function RerankCard({
+  r,
+  last,
+  onToggle,
+  busy,
+}: {
+  r: RerankInfo
+  last: EvalRunDetail | null
+  onToggle: (v: boolean) => void
+  busy: boolean
+}) {
+  const without = last?.ndcg_without_rerank
+  const delta = without != null && last?.ndcg != null ? last.ndcg - without : null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <ArrowDownUp className="size-4" /> Reranker
+          <Badge variant={r.enabled ? "default" : "secondary"}>{r.enabled ? "ligado" : r.status}</Badge>
+        </CardTitle>
+        <CardDescription>
+          Um modelo lê a busca e cada um dos {r.top ?? 10} primeiros resultados juntos e reordena o topo.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div>
+            <div className="text-lg font-semibold tabular-nums">{r.avg_ms == null ? "—" : `${r.avg_ms} ms`}</div>
+            <div className="text-muted-foreground text-xs">por busca</div>
+          </div>
+          <div>
+            <div className="text-lg font-semibold tabular-nums">{fmt(r.runs)}</div>
+            <div className="text-muted-foreground text-xs">reordenações</div>
+          </div>
+          <div>
+            <div className="text-lg font-semibold tabular-nums">{fmt(r.skipped_busy)}</div>
+            <div className="text-muted-foreground text-xs">puladas (ocupado)</div>
+          </div>
+        </div>
+        {without != null && (
+          <p className="bg-muted rounded-md p-2">
+            NDCG@10 com reranker <b>{n2(last?.ndcg)}</b>, sem <b>{n2(without)}</b>
+            {delta != null && (
+              <span className={cn("ml-1 font-medium", delta >= 0 ? "text-emerald-600" : "text-destructive")}>
+                ({delta >= 0 ? "+" : ""}
+                {n2(delta)})
+              </span>
+            )}
+          </p>
+        )}
+        {without == null && r.enabled && (
+          <p className="text-muted-foreground text-xs">Recalcule a nota para comparar com e sem o reranker.</p>
+        )}
+        {r.loaded && (
+          <Button variant="outline" className="w-full" disabled={busy} onClick={() => onToggle(!r.enabled)}>
+            {busy && <Loader2 className="animate-spin" />} {r.enabled ? "Desligar" : "Ligar"} reranker
+          </Button>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 

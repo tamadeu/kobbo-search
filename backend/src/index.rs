@@ -183,6 +183,8 @@ pub struct Hit {
     pub quality: Option<f32>,
     /// idioma da página (detectado pelo texto, ou a tag declarada)
     pub lang: Option<String>,
+    /// nota do reranker (logit; maior = mais relevante), quando ele leu este resultado
+    pub rerank: Option<f32>,
     pub host_rank: f32,
     pub click_boost: f32,
     /// Multiplicador de relevância textual (palavra exata, domínio, título)
@@ -225,6 +227,8 @@ pub struct SearchOpts {
     pub news: bool,
     /// ignora os sinônimos (comparação no admin)
     pub no_synonyms: bool,
+    /// sem o reranker (comparação na avaliação)
+    pub no_rerank: bool,
 }
 const SEMANTIC_CANDIDATES: usize = 100;
 /// Reciprocal Rank Fusion
@@ -271,6 +275,7 @@ pub struct SearchService {
     pub synonyms: Arc<crate::synonyms::Synonyms>,
     pub quality: Arc<crate::quality::QualityIndex>,
     pub langs: Arc<crate::lang::LangIndex>,
+    pub reranker: Arc<OnceLock<Arc<crate::rerank::Reranker>>>,
 }
 
 struct Candidate {
@@ -309,6 +314,7 @@ impl SearchService {
             synonyms: Arc::new(crate::synonyms::Synonyms::empty()),
             quality: Arc::new(crate::quality::QualityIndex::empty()),
             langs: Arc::new(crate::lang::LangIndex::empty()),
+            reranker: Arc::new(OnceLock::new()),
         })
     }
 
@@ -329,6 +335,12 @@ impl SearchService {
     /// Notas de qualidade das páginas (o crawler atualiza).
     pub fn with_quality(mut self, q: Arc<crate::quality::QualityIndex>) -> Self {
         self.quality = q;
+        self
+    }
+
+    /// Reranker (carregado depois, em segundo plano).
+    pub fn with_reranker(mut self, r: Arc<OnceLock<Arc<crate::rerank::Reranker>>>) -> Self {
+        self.reranker = r;
         self
     }
 
@@ -673,6 +685,65 @@ impl SearchService {
             }
             None => None,
         };
+
+        // ---- reranker: reordena o topo lendo a busca e cada página juntas ----
+        let mut rerank_scores: HashMap<String, f32> = HashMap::new();
+        if let Some(rr) = self
+            .reranker
+            .get()
+            .filter(|r| r.enabled() && !opts.no_rerank && !parsed.words.is_empty())
+        {
+            let n = rr.top.min(scored.len());
+            if offset < n && n >= 2 {
+                let items: Vec<(String, String)> = scored[..n]
+                    .iter()
+                    .map(|s| {
+                        let (c, doc, url) = (&s.1, &s.2, &s.3);
+                        let passage = c
+                            .bm25_rank
+                            .is_none()
+                            .then_some(c.chunk)
+                            .flatten()
+                            .and_then(|k| chunk_snippet(&get(doc, f.body), k, &parsed.words))
+                            .map(|h| plain_text(&h))
+                            .or_else(|| {
+                                snippets
+                                    .as_ref()
+                                    .map(|g| g.snippet_from_doc(doc).fragment().to_owned())
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| get(doc, f.body).chars().take(400).collect());
+                        let mut text = get(doc, f.title);
+                        let desc = get(doc, f.description);
+                        for part in [desc, passage] {
+                            if !part.trim().is_empty() {
+                                if !text.is_empty() {
+                                    text.push_str(". ");
+                                }
+                                text.push_str(part.trim());
+                            }
+                        }
+                        (url.clone(), text)
+                    })
+                    .collect();
+                match rr.score(&parsed.words.join(" "), &items) {
+                    Some(Ok(sc)) => {
+                        let order = crate::rerank::fuse(&sc, rr.weight);
+                        let mut head: Vec<_> = scored.drain(..n).map(Some).collect();
+                        let reordered: Vec<_> =
+                            order.iter().filter_map(|i| head[*i].take()).collect();
+                        scored.splice(0..0, reordered);
+                        for ((u, _), s) in items.into_iter().zip(sc) {
+                            rerank_scores.insert(u, s);
+                        }
+                    }
+                    Some(Err(e)) => tracing::warn!("reranker: {e:#}"),
+                    // outro reranqueamento rodando: a busca não espera
+                    None => {}
+                }
+            }
+        }
+
         for (
             score,
             c,
@@ -703,7 +774,9 @@ impl SearchService {
                     let src = if d.is_empty() { get(&doc, f.body) } else { d };
                     html_escape(&src.chars().take(220).collect::<String>())
                 });
+            let rerank = rerank_scores.get(&url).copied();
             res.hits.push(Hit {
+                rerank,
                 url,
                 host,
                 title: get(&doc, f.title),
@@ -1147,6 +1220,25 @@ fn chunk_snippet(body: &str, n: usize, words: &[String]) -> Option<String> {
     }
     flush(&mut word, &mut out);
     Some(out)
+}
+
+/// Texto puro de um trecho em HTML (sem <b> e entidades), para o reranker.
+fn plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 pub fn html_escape(s: &str) -> String {

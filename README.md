@@ -261,6 +261,34 @@ inclusive nas que não declaram idioma.
   detectadas pelo texto guardado. Admin → Depurar mostra o idioma; `/metrics` tem
   `kobbo_pages_lang_home` e `kobbo_pages_lang_other`.
 
+## Reranker
+
+Depois do BM25 + semântica, um cross-encoder lê a busca junto com cada um dos 10 primeiros
+resultados (título, descrição e o trecho que casou) e dá uma nota de relevância
+(`backend/src/rerank.rs`). A nova ordem funde a ordem original com a do modelo (RRF), para um
+modelo errado não derrubar sozinho um resultado ótimo.
+
+- **Modelo:** `unicamp-dl/mMiniLM-L6-v2-pt-v2` (6 camadas, treinado no MS MARCO traduzido
+  para português, ~430 MB, baixado no primeiro start para `$DATA_DIR/models`). Esse
+  repositório só tem `pytorch_model.bin`; ele é lido sem executar nada do arquivo.
+- **Custo medido** (2 CPUs, sem concorrência): ~280 ms para 10 resultados; o de 12 camadas
+  (`cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`) custaria ~3×.
+- **Nunca faz a busca esperar:** se já há um reranqueamento rodando, a busca sai com a ordem
+  normal. Notas ficam em cache (busca + URL), então a página 2 e buscas repetidas não pagam de novo.
+- **Admin → Avaliação:** card com tempo médio, buscas puladas, botão para ligar/desligar (grava
+  em `settings.json`) e o NDCG@10 com e sem reranker a cada "Recalcular nota", que mostra se
+  ele está ajudando. Admin → Depurar mostra a nota de cada resultado.
+- `/metrics`: `kobbo_rerank_runs_total`, `kobbo_rerank_skipped_busy_total`, `kobbo_rerank_ms_total`.
+
+| Variável | Padrão | |
+|---|---|---|
+| `RERANK` | `true` | liga o reranker |
+| `RERANK_MODEL` | `unicamp-dl/mMiniLM-L6-v2-pt-v2` | qualquer XLM-RoBERTa de uma saída |
+| `RERANK_MODEL_URL` | Hugging Face | espelho dos arquivos |
+| `RERANK_TOP` | `10` | resultados reordenados |
+| `RERANK_MAX_TOKENS` | `128` | tokens por par busca + página |
+| `RERANK_WEIGHT` | `1.0` | peso do modelo na fusão (0 = só a ordem original) |
+
 ## Sinônimos
 
 Em **Admin → Sinônimos** ficam grupos de termos equivalentes ("celular, smartphone",
