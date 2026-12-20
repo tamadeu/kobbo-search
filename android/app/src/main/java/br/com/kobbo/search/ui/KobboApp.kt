@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import br.com.kobbo.search.data.KobboApi
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -272,7 +273,7 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                             onClear = vm::clearRecents,
                         )
                     }
-                    Spacer(Modifier.height(96.dp))
+                    Spacer(Modifier.height(84.dp))
                 }
                 if (!focused) {
                     BottomNav(
@@ -348,12 +349,12 @@ private fun BottomNav(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(34.dp),
+        shape = RoundedCornerShape(28.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        shadowElevation = 10.dp,
-        modifier = modifier.widthIn(max = 600.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        shadowElevation = 8.dp,
+        modifier = modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        Row(Modifier.fillMaxWidth().height(72.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             NavItem("Início", if (tab == Tab.Home) Icons.Filled.Home else Icons.Outlined.Home, tab == Tab.Home && !ask, onHome, Modifier.weight(1f))
             NavItem("Buscar", Icons.Outlined.Search, false, onSearch, Modifier.weight(1f))
             if (askEnabled) NavItem("IA", Icons.Outlined.AutoAwesome, tab == Tab.Home && ask, onAi, Modifier.weight(1f))
@@ -367,16 +368,16 @@ private fun NavItem(label: String, icon: androidx.compose.ui.graphics.vector.Ima
     val color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     Column(
         modifier
-            .height(60.dp)
-            .clip(RoundedCornerShape(28.dp))
+            .height(46.dp)
+            .clip(RoundedCornerShape(23.dp))
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
             .clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, null, Modifier.size(26.dp), tint = color)
-        Spacer(Modifier.height(2.dp))
-        Text(label, style = MaterialTheme.typography.labelLarge, color = color, maxLines = 1)
+        Icon(icon, null, Modifier.size(20.dp), tint = color)
+        Spacer(Modifier.height(1.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp), color = color, maxLines = 1)
     }
 }
 

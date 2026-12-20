@@ -145,7 +145,7 @@ private fun themeTint(key: String): Color = when (key) {
     else -> Color(0xFF1F5EFF)
 }
 
-private val CardShape = RoundedCornerShape(20.dp)
+private val CardShape = RoundedCornerShape(16.dp)
 
 @Composable
 private fun cardColor() = MaterialTheme.colorScheme.surfaceContainerLowest
@@ -156,7 +156,7 @@ private fun SoftCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = nul
     Surface(
         shape = CardShape,
         color = cardColor(),
-        shadowElevation = 3.dp,
+        shadowElevation = 2.dp,
         modifier = modifier.then(if (onClick != null) Modifier.clip(CardShape).clickable(onClick = onClick) else Modifier),
     ) {
         Box(content = content)
@@ -167,12 +167,12 @@ private fun SoftCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = nul
 
 @Composable
 fun HomeHeader(name: String, onAvatar: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        BrandMark(44.dp)
-        Spacer(Modifier.width(12.dp))
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        BrandMark(34.dp)
+        Spacer(Modifier.width(10.dp))
         Text(
             "Kobbo",
-            style = MaterialTheme.typography.headlineMedium.copy(fontSize = 30.sp, fontWeight = FontWeight.Bold),
+            style = MaterialTheme.typography.headlineMedium.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
@@ -196,18 +196,18 @@ private fun Avatar(name: String, onClick: () -> Unit) {
     val initials = Profile.initials(name)
     Box(
         Modifier
-            .size(48.dp)
-            .border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
-            .padding(4.dp)
+            .size(38.dp)
+            .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+            .padding(3.dp)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.primaryContainer)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (initials.isEmpty()) {
-            Icon(Icons.Default.Person, "Definir seu nome", tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            Icon(Icons.Default.Person, "Definir seu nome", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
         } else {
-            Text(initials, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            Text(initials, style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp), color = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     }
 }
@@ -217,15 +217,15 @@ fun Greeting(name: String) {
     val first = Profile.firstName(name)
     Text(
         if (first.isEmpty()) "Olá!" else "Olá, $first",
-        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold, fontSize = 38.sp, letterSpacing = (-0.5).sp),
+        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold, fontSize = 26.sp, lineHeight = 32.sp, letterSpacing = (-0.3).sp),
         color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.padding(top = 28.dp),
+        modifier = Modifier.padding(top = 20.dp),
     )
     Text(
         "Pesquise, descubra e pergunte em um só lugar.",
-        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp),
+        style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 4.dp, bottom = 22.dp),
+        modifier = Modifier.padding(top = 2.dp, bottom = 16.dp),
     )
 }
 
@@ -247,39 +247,39 @@ fun HomeContent(
     Column(Modifier.fillMaxWidth()) {
         // atalhos
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 22.dp, bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 16.dp, bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (askEnabled) Tile("Modo IA", Icons.Filled.AutoAwesome, ask, onToggleAsk)
             QuickFilter.entries.forEach { f -> Tile(f.label, f.icon, filter == f) { onFilter(f) } }
         }
 
         if (askEnabled) {
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(14.dp))
             AiPromoCard(onTryAi)
         }
 
         // cards de informação
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 20.dp, bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 14.dp, bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             WeatherCard(state.weather, state.weatherLoading, state.weatherAllowed, onWeather)
             val last = state.recents.firstOrNull()
             if (last != null) {
                 InfoCard("Continuar", Icons.Default.History, onClick = { onSearch(last.q) }) {
-                    Text(last.q, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(last.q, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             } else {
                 InfoCard("Dica", Icons.Outlined.Lightbulb, onClick = { onSearch("\"pão de queijo\" receita") }) {
-                    Text("Aspas acham a frase exata", style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+                    Text("Aspas acham a frase exata", style = MaterialTheme.typography.bodySmall, maxLines = 2)
                 }
             }
             val top = state.home?.top.orEmpty()
             if (top.isNotEmpty()) {
                 InfoCard("Em alta", Icons.AutoMirrored.Outlined.TrendingUp, onClick = { onSearch(top[0]) }) {
                     top.take(2).forEach {
-                        Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -288,18 +288,18 @@ fun HomeContent(
         // temas
         val themes = state.home?.themes?.takeIf { it.isNotEmpty() } ?: DEFAULT_THEMES
         var all by rememberSaveable { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth().padding(top = 26.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Explorar por tema", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Explorar por tema", style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp), modifier = Modifier.weight(1f))
             if (themes.size > 6) {
                 TextButton(onClick = { all = !all }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text(if (all) "Ver menos" else "Ver mais")
+                    Text(if (all) "Ver menos" else "Ver mais", style = MaterialTheme.typography.labelLarge)
                     Spacer(Modifier.width(4.dp))
-                    Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp).rotate(if (all) -90f else 0f))
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(16.dp).rotate(if (all) -90f else 0f))
                 }
             }
         }
         (if (all) themes else themes.take(6)).chunked(3).forEach { row ->
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 row.forEach { t -> ThemeCard(t, Modifier.weight(1f)) { onSearch(t.query) } }
                 repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
             }
@@ -325,22 +325,22 @@ fun HomeContent(
 
 @Composable
 private fun Tile(label: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(14.dp)
     Surface(
         shape = shape,
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else cardColor(),
-        shadowElevation = if (selected) 4.dp else 2.dp,
-        modifier = Modifier.width(98.dp).height(88.dp).clip(shape).clickable(onClick = onClick),
+        shadowElevation = if (selected) 3.dp else 1.dp,
+        modifier = Modifier.width(76.dp).height(66.dp).clip(shape).clickable(onClick = onClick),
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Icon(
                 icon,
                 null,
-                Modifier.size(28.dp),
+                Modifier.size(20.dp),
                 tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Spacer(Modifier.height(6.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp), maxLines = 1)
         }
     }
 }
@@ -351,48 +351,49 @@ private fun AiPromoCard(onTry: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(26.dp))
+            .clip(RoundedCornerShape(20.dp))
             .background(
                 Brush.linearGradient(
                     listOf(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
                 ),
             )
-            .padding(22.dp),
+            .padding(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(
                     "Novo",
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
                     color = primary,
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(cardColor().copy(alpha = 0.7f))
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(horizontal = 9.dp, vertical = 2.dp),
                 )
                 Text(
                     "Modo IA",
-                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold, fontSize = 32.sp),
-                    modifier = Modifier.padding(top = 10.dp),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 20.sp),
+                    modifier = Modifier.padding(top = 6.dp),
                 )
                 Text(
                     "Respostas mais completas, com contexto e fontes.",
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),
+                    modifier = Modifier.padding(top = 2.dp, bottom = 12.dp),
                 )
                 Button(
                     onClick = onTry,
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(containerColor = primary),
-                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp),
                 ) {
-                    Text("Experimentar", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.width(8.dp))
-                    Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(20.dp))
+                    Text("Experimentar", style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp))
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(16.dp))
                 }
             }
-            AiIllustration(Modifier.width(120.dp).height(120.dp))
+            AiIllustration(Modifier.width(110.dp).height(100.dp))
         }
     }
 }
@@ -405,21 +406,21 @@ private fun AiIllustration(modifier: Modifier) {
     Box(modifier) {
         // página de trás
         Box(
-            Modifier.offset(x = 18.dp, y = 22.dp).width(96.dp).height(78.dp)
+            Modifier.offset(x = 16.dp, y = 20.dp).width(84.dp).height(66.dp)
                 .rotate(-6f).clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.55f)),
         )
         // página da frente
         Box(
-            Modifier.offset(x = 6.dp, y = 14.dp).width(100.dp).height(80.dp).rotate(-6f)
+            Modifier.offset(x = 4.dp, y = 12.dp).width(88.dp).height(68.dp).rotate(-6f)
                 .shadow(8.dp, RoundedCornerShape(12.dp)).clip(RoundedCornerShape(12.dp)).background(Color.White)
-                .padding(10.dp),
+                .padding(8.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.width(52.dp).height(5.dp).clip(RoundedCornerShape(3.dp)).background(line))
                 Box(Modifier.width(38.dp).height(5.dp).clip(RoundedCornerShape(3.dp)).background(line))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(
-                        Modifier.width(34.dp).height(26.dp).clip(RoundedCornerShape(6.dp))
+                        Modifier.width(28.dp).height(22.dp).clip(RoundedCornerShape(6.dp))
                             .background(Brush.verticalGradient(listOf(Color(0xFFB9A7FF), primary))),
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -432,30 +433,30 @@ private fun AiIllustration(modifier: Modifier) {
         }
         // selo
         Box(
-            Modifier.align(Alignment.TopEnd).size(36.dp).shadow(6.dp, RoundedCornerShape(11.dp))
-                .clip(RoundedCornerShape(11.dp)).background(primary),
+            Modifier.align(Alignment.TopEnd).size(30.dp).shadow(5.dp, RoundedCornerShape(9.dp))
+                .clip(RoundedCornerShape(9.dp)).background(primary),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Filled.AutoAwesome, null, Modifier.size(20.dp), tint = Color.White)
+            Icon(Icons.Filled.AutoAwesome, null, Modifier.size(16.dp), tint = Color.White)
         }
     }
 }
 
 // ---------------- cards de informação ----------------
 
-private val InfoW = 158.dp
-private val InfoH = 104.dp
+private val InfoW = 132.dp
+private val InfoH = 84.dp
 
 @Composable
 private fun InfoCard(title: String, icon: ImageVector, onClick: () -> Unit, body: @Composable () -> Unit) {
     SoftCard(Modifier.width(InfoW).height(InfoH), onClick = onClick) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(6.dp))
-                Text(title, style = MaterialTheme.typography.titleSmall)
+                Icon(icon, null, Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(5.dp))
+                Text(title, style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp))
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             body()
         }
     }
@@ -463,21 +464,21 @@ private fun InfoCard(title: String, icon: ImageVector, onClick: () -> Unit, body
 
 @Composable
 private fun WeatherCard(w: WeatherNow?, loading: Boolean, allowed: Boolean, onClick: () -> Unit) {
-    SoftCard(Modifier.width(InfoW + 24.dp).height(InfoH), onClick = onClick) {
-        Column(Modifier.padding(14.dp)) {
+    SoftCard(Modifier.width(InfoW + 20.dp).height(InfoH), onClick = onClick) {
+        Column(Modifier.padding(12.dp)) {
             Text(
                 w?.city?.takeIf { it.isNotBlank() } ?: "Clima",
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             when {
                 w != null -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    WeatherIcon(w, Modifier.size(38.dp))
-                    Spacer(Modifier.width(10.dp))
+                    WeatherIcon(w, Modifier.size(28.dp))
+                    Spacer(Modifier.width(8.dp))
                     Column {
-                        Text("${w.tempC}°", style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold))
+                        Text("${w.tempC}°", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 20.sp))
                         Text(
                             "${w.label} · ${w.humidity}%",
                             style = MaterialTheme.typography.bodySmall,
@@ -489,7 +490,7 @@ private fun WeatherCard(w: WeatherNow?, loading: Boolean, allowed: Boolean, onCl
                 }
                 loading -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 else -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.WbSunny, null, Modifier.size(30.dp), tint = Color(0xFFFFB300))
+                    Icon(Icons.Filled.WbSunny, null, Modifier.size(24.dp), tint = Color(0xFFFFB300))
                     Spacer(Modifier.width(8.dp))
                     Text(
                         if (allowed) "Toque para atualizar" else "Toque para ver o clima perto de você",
@@ -524,7 +525,7 @@ private fun WeatherIcon(w: WeatherNow, modifier: Modifier) {
 @Composable
 private fun ThemeCard(t: Theme, modifier: Modifier, onClick: () -> Unit) {
     val surface = cardColor()
-    SoftCard(modifier.height(72.dp), onClick = onClick) {
+    SoftCard(modifier.height(58.dp), onClick = onClick) {
         Box(Modifier.fillMaxSize().background(themeTint(t.icon).copy(alpha = 0.18f)))
         if (t.image.isNotBlank()) {
             AsyncImage(
@@ -540,10 +541,10 @@ private fun ThemeCard(t: Theme, modifier: Modifier, onClick: () -> Unit) {
                 Brush.horizontalGradient(0f to surface, 0.38f to surface, 0.78f to surface.copy(alpha = 0f)),
             ),
         )
-        Column(Modifier.align(Alignment.CenterStart).padding(start = 12.dp)) {
-            Icon(themeIcon(t.icon), null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
-            Spacer(Modifier.height(4.dp))
-            Text(t.label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Visible)
+        Column(Modifier.align(Alignment.CenterStart).padding(start = 10.dp)) {
+            Icon(themeIcon(t.icon), null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurface)
+            Spacer(Modifier.height(3.dp))
+            Text(t.label, style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Visible)
         }
     }
 }

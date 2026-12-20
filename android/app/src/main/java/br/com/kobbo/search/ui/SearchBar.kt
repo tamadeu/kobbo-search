@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 /**
  * Campo de busca com voz, limpar, modo Buscar/Perguntar e sugestões.
@@ -67,18 +68,18 @@ fun SearchBar(
 ) {
     Column(modifier) {
         Surface(
-            shape = RoundedCornerShape(30.dp),
+            shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             border = androidx.compose.foundation.BorderStroke(
-                1.5.dp,
-                MaterialTheme.colorScheme.primary.copy(alpha = if (ask) 0.9f else 0.55f),
+                1.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = if (ask) 0.9f else 0.5f),
             ),
-            shadowElevation = 3.dp,
+            shadowElevation = 2.dp,
             tonalElevation = 0.dp,
         ) {
             Column {
                 Row(
-                    Modifier.fillMaxWidth().height(60.dp).padding(start = 6.dp, end = 6.dp),
+                    Modifier.fillMaxWidth().height(50.dp).padding(start = 4.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (onBack != null) {
@@ -87,7 +88,7 @@ fun SearchBar(
                         Icon(
                             if (ask) Icons.Default.AutoAwesome else Icons.Default.Search,
                             null,
-                            Modifier.padding(start = 14.dp, end = 4.dp).size(26.dp),
+                            Modifier.padding(start = 12.dp, end = 2.dp).size(20.dp),
                             tint = if (ask) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         )
                     }
@@ -95,7 +96,7 @@ fun SearchBar(
                         value = value,
                         onValueChange = onValueChange,
                         singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface),
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, capitalization = KeyboardCapitalization.None, autoCorrectEnabled = true),
                         keyboardActions = KeyboardActions(onSearch = { onSubmit(value.text) }),
@@ -108,7 +109,9 @@ fun SearchBar(
                             if (value.text.isEmpty()) {
                                 Text(
                                     if (ask) "Pergunte ao Modo IA…" else "O que você quer encontrar?",
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp),
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -123,7 +126,7 @@ fun SearchBar(
                     }
                     if (onVoice != null) {
                         IconButton(onClick = onVoice) {
-                            Icon(Icons.Default.Mic, "Buscar por voz", tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Default.Mic, "Buscar por voz", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -177,12 +180,12 @@ private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 fun Logo(modifier: Modifier = Modifier, small: Boolean = false) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        BrandMark(if (small) 30.dp else 40.dp)
-        Spacer(Modifier.width(10.dp))
+        BrandMark(if (small) 26.dp else 34.dp)
+        Spacer(Modifier.width(8.dp))
         Text(
             "Kobbo",
-            style = (if (small) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
-                .copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold),
+            style = MaterialTheme.typography.titleLarge
+                .copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, fontSize = if (small) 18.sp else 22.sp),
             color = MaterialTheme.colorScheme.onSurface,
         )
     }

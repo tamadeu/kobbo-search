@@ -88,11 +88,12 @@ private val KobboType = Typography(
     titleLarge = base.titleLarge.copy(fontFamily = SpaceGrotesk, fontWeight = FontWeight.SemiBold),
     titleMedium = base.titleMedium.copy(fontFamily = Inter, fontWeight = FontWeight.SemiBold),
     titleSmall = base.titleSmall.copy(fontFamily = Inter, fontWeight = FontWeight.SemiBold),
-    bodyLarge = base.bodyLarge.copy(fontFamily = Inter),
-    bodyMedium = base.bodyMedium.copy(fontFamily = Inter, lineHeight = 21.sp),
-    bodySmall = base.bodySmall.copy(fontFamily = Inter),
-    labelLarge = base.labelLarge.copy(fontFamily = Inter, fontWeight = FontWeight.Medium),
-    labelMedium = base.labelMedium.copy(fontFamily = Inter, fontWeight = FontWeight.Medium),
+    // sem o espaçamento extra entre letras do Material (o Inter já é aberto)
+    bodyLarge = base.bodyLarge.copy(fontFamily = Inter, letterSpacing = 0.sp),
+    bodyMedium = base.bodyMedium.copy(fontFamily = Inter, lineHeight = 20.sp, letterSpacing = 0.sp),
+    bodySmall = base.bodySmall.copy(fontFamily = Inter, letterSpacing = 0.sp),
+    labelLarge = base.labelLarge.copy(fontFamily = Inter, fontWeight = FontWeight.Medium, letterSpacing = 0.sp),
+    labelMedium = base.labelMedium.copy(fontFamily = Inter, fontWeight = FontWeight.Medium, letterSpacing = 0.sp),
     labelSmall = base.labelSmall.copy(fontFamily = Inter, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp),
 )
 
