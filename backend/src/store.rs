@@ -85,6 +85,11 @@ pub struct PageMeta {
     /// Intervalo de recrawl atual (s)
     #[serde(default)]
     pub recrawl_secs: Option<u64>,
+    /// Validadores HTTP da última resposta 2xx, para o recrawl perguntar "mudou?"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]

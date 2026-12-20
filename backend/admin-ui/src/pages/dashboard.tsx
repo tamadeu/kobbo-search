@@ -175,7 +175,11 @@ function CrawlDashboard({ s, loading, updatedAt }: { s?: Stats; loading: boolean
         <StatCard
           title="Páginas buscadas"
           value={fmt(s?.pages)}
-          hint={`${fmt(s?.indexed)} indexadas nesta execução`}
+          hint={
+            s?.not_modified
+              ? `${fmt(s?.indexed)} indexadas · ${fmt(s.not_modified)} sem mudança (${fmtBytes(s.bytes_saved)} poupados)`
+              : `${fmt(s?.indexed)} indexadas nesta execução`
+          }
           icon={Layers}
           loading={loading}
         />

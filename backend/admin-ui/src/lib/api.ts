@@ -45,6 +45,9 @@ export type Stats = {
   pages?: number
   indexed?: number
   errors?: number
+  not_modified?: number
+  bytes_saved?: number
+  embed_skipped?: number
   in_flight?: number
   max_concurrency?: number
   pages_per_sec?: number

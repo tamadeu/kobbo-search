@@ -607,6 +607,27 @@ impl Monitor {
                 );
             }
             {
+                use std::sync::atomic::Ordering::Relaxed;
+                g(
+                    "kobbo_not_modified_total",
+                    "Recrawls respondidos com 304 (não mudou)",
+                    "counter",
+                    crate::crawler::NOT_MODIFIED.load(Relaxed) as f64,
+                );
+                g(
+                    "kobbo_bytes_saved_total",
+                    "Bytes que deixaram de ser baixados por causa do 304",
+                    "counter",
+                    crate::crawler::BYTES_SAVED.load(Relaxed) as f64,
+                );
+                g(
+                    "kobbo_embed_skipped_unchanged_total",
+                    "Recrawls com texto igual que não voltaram para os embeddings",
+                    "counter",
+                    crate::crawler::EMBED_SKIPPED.load(Relaxed) as f64,
+                );
+            }
+            {
                 let r = crate::crawler::RejectedCounts::now();
                 for (name, help, v) in [
                     (

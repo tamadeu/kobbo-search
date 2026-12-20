@@ -246,6 +246,21 @@ andam devagar, mas não param; a sobra vai para as mais altas. A fila do formato
 convertida uma vez, no primeiro start. O painel mostra a fila dividida em alta/média/baixa,
 e `kobbo-search stats` mostra as 8 faixas.
 
+## Recrawl condicional
+
+O crawler guarda o `ETag` e o `Last-Modified` de cada página que respondeu 2xx. No recrawl,
+manda `If-None-Match` / `If-Modified-Since`. Se o site responde **304**, nada é baixado,
+analisado ou reindexado: a página continua no índice e o próximo recrawl é espaçado, como
+quando o conteúdo vem igual.
+
+Quando o site não dá suporte a isso e manda a página inteira, mas o texto é igual ao da
+última visita, a página não volta para a fila de embeddings: os vetores de antes continuam
+valendo. É a parte mais cara do recrawl.
+
+O painel mostra quantos recrawls vieram sem mudança e quantos bytes foram poupados.
+`/metrics`: `kobbo_not_modified_total`, `kobbo_bytes_saved_total`,
+`kobbo_embed_skipped_unchanged_total`.
+
 ## Armadilhas e limite por site
 
 Alguns sites geram URLs sem fim. Sem limite, um único site desses ocupa a fila inteira

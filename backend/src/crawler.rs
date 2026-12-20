@@ -76,6 +76,12 @@ pub struct BackupStatus {
     pub last_error: Option<String>,
 }
 
+/// Recrawls respondidos com 304 (não mudou) e bytes que deixaram de ser baixados.
+pub static NOT_MODIFIED: AtomicU64 = AtomicU64::new(0);
+pub static BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+/// Recrawls com texto igual ao anterior: não voltam para a fila de embeddings.
+pub static EMBED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 const RECENT_MAX: usize = 300;
 const META_PAUSED: &str = "paused";
 
@@ -123,6 +129,10 @@ pub struct CrawlerStats {
     /// URLs recusadas pela fila: armadilhas, orçamento do site, variações de parâmetros,
     /// subdomínios demais
     pub rejected: RejectedCounts,
+    /// recrawls respondidos com 304 desde o start, bytes economizados e embeddings evitados
+    pub not_modified: u64,
+    pub bytes_saved: u64,
+    pub embed_skipped: u64,
 }
 
 #[derive(Serialize, Clone, Copy, Default)]
@@ -603,6 +613,9 @@ impl Crawler {
             backup: self.backup_status.read().unwrap().clone(),
             backup_enabled: self.s3.is_some(),
             rejected: RejectedCounts::now(),
+            not_modified: NOT_MODIFIED.load(Ordering::Relaxed),
+            bytes_saved: BYTES_SAVED.load(Ordering::Relaxed),
+            embed_skipped: EMBED_SKIPPED.load(Ordering::Relaxed),
         }
     }
 
@@ -1206,7 +1219,21 @@ impl Crawler {
             return Ok(Outcome::error(0, "robots.txt"));
         }
 
-        let resp = match self.http.get(url.as_str()).send().await {
+        // recrawl: pergunta ao site se a página mudou desde a última visita
+        let prev_ok = self
+            .store
+            .get_page(url)?
+            .filter(|p| (200..300).contains(&p.status));
+        let mut req = self.http.get(url.as_str());
+        if let Some(p) = &prev_ok {
+            if let Some(e) = &p.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, e.as_str());
+            }
+            if let Some(lm) = &p.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+            }
+        }
+        let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 // host lento/fora do ar: espera mais antes de tentar outra URL dele
@@ -1216,6 +1243,11 @@ impl Crawler {
         };
 
         let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(p) = prev_ok {
+                return self.not_modified(item, p);
+            }
+        }
         if status.as_u16() == 429 || status.as_u16() == 503 {
             let retry = resp
                 .headers()
@@ -1239,6 +1271,22 @@ impl Crawler {
         }
 
         let headers = resp.headers().clone();
+        let validator = |h: reqwest::header::HeaderName| {
+            headers
+                .get(h)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 200)
+                .map(str::to_owned)
+        };
+        let (etag, last_modified) = if status.is_success() {
+            (
+                validator(reqwest::header::ETAG),
+                validator(reqwest::header::LAST_MODIFIED),
+            )
+        } else {
+            (None, None)
+        };
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -1379,7 +1427,14 @@ impl Crawler {
                 self.dates.set(final_url.as_str(), parsed.published);
                 self.quality.set(final_url.as_str(), parsed.quality);
                 self.langs.set(final_url.as_str(), parsed.lang.as_deref());
-                if self.cfg.semantic.semantic {
+                // texto igual ao da última visita: os vetores de antes continuam valendo
+                let unchanged = prev.as_ref().is_some_and(|p| {
+                    (200..300).contains(&p.status) && p.content_hash == Some(content_hash)
+                });
+                if unchanged {
+                    EMBED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                }
+                if self.cfg.semantic.semantic && !unchanged {
                     self.store.enqueue_embed(
                         final_url.as_str(),
                         &embed::queue_text(
@@ -1434,6 +1489,8 @@ impl Crawler {
                 simhash: page_simhash,
                 content_hash: Some(content_hash),
                 recrawl_secs,
+                etag,
+                last_modified,
             },
         )?;
 
@@ -1452,6 +1509,40 @@ impl Crawler {
             out_links: parsed.links.len() as u32,
             indexed: should_index,
             error,
+        })
+    }
+
+    /// Resposta 304: a página não mudou. Nada de baixar, analisar ou reindexar; só espaça o
+    /// próximo recrawl como se o conteúdo fosse igual.
+    fn not_modified(&self, item: &FrontierItem, prev: PageMeta) -> Result<Outcome> {
+        NOT_MODIFIED.fetch_add(1, Ordering::Relaxed);
+        BYTES_SAVED.fetch_add(prev.bytes as u64, Ordering::Relaxed);
+        let url = &item.url;
+        let recrawl_secs = prev
+            .content_hash
+            .and_then(|h| self.next_recrawl_secs(Some(&prev), h, 200));
+        if let Some(secs) = recrawl_secs {
+            let quality = self.quality.get(url.as_str());
+            let bucket = crate::priority::recrawl_bucket(quality, quality.is_some(), secs);
+            self.store
+                .reschedule(url, item.depth, now_ms() + secs * 1000, false, bucket)?;
+        }
+        self.store.put_page(
+            url,
+            &PageMeta {
+                fetched_at: chrono::Utc::now().timestamp(),
+                recrawl_secs,
+                ..prev
+            },
+        )?;
+        Ok(Outcome {
+            status: 304,
+            bytes: 0,
+            content_type: String::new(),
+            lang: String::new(),
+            out_links: 0,
+            indexed: false,
+            error: String::new(),
         })
     }
 
