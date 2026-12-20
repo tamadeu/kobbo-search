@@ -235,6 +235,13 @@ feitas. As notas ficam no ClickHouse (`eval_judgments`) e alimentam:
   3 minutos depois de cada deploy e quando você pede, com histórico em `eval_runs` e a lista
   das piores buscas. A cobertura mostra quantos dos 10 primeiros resultados têm nota: abaixo de
   ~70% a nota é pouco confiável e vale avaliar mais.
+- **Trechos**: a semântica lê a página inteira, não só o começo. O conteúdo principal é
+  dividido em até `EMBED_MAX_CHUNKS` (padrão 4) trechos de ~1.200 caracteres, cortados em fim
+  de frase e com um pouco de sobreposição; cada trecho tem seu vetor, com o título da página
+  como contexto. A busca fica com o trecho mais próximo de cada página, e nos resultados que
+  vieram só da semântica o snippet é esse trecho (a partir da frase com palavras da busca).
+  Cada trecho custa um embedding: acompanhe `kobbo_embed_queue` e baixe o limite se a fila
+  crescer. Páginas já indexadas ganham os trechos quando o crawler volta a elas.
 - **Páginas coringa**: modelos de portal, telas de login e páginas só de menu ficam perto de
   buscas sobre qualquer assunto. A cada 6 h, 48 buscas de assuntos bem diferentes procuram as
   páginas que aparecem entre as vizinhas de 4 ou mais delas; essas não entram como resultado só

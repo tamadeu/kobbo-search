@@ -252,6 +252,8 @@ struct Candidate {
     bm25: Option<f32>,
     sem_rank: Option<usize>,
     sim: Option<f32>,
+    /// trecho da página que a semântica achou mais perto da busca
+    chunk: Option<usize>,
 }
 
 impl SearchService {
@@ -436,6 +438,7 @@ impl SearchService {
                 bm25_rank: Some(i),
                 bm25: Some(*score),
                 sem_rank: None,
+                chunk: None,
                 sim: None,
             })
             .collect();
@@ -446,17 +449,17 @@ impl SearchService {
             res.semantic = true;
             let floor = min_sim.unwrap_or_else(|| sem.min_sim());
             let qv = sem.embedder.embed_query(&parsed.semantic)?;
-            let near: Vec<(String, f32)> = sem
+            let near: Vec<(String, f32, usize)> = sem
                 .vectors
-                .search(&qv, SEMANTIC_CANDIDATES)?
+                .search_chunks(&qv, SEMANTIC_CANDIDATES)?
                 .into_iter()
-                .filter(|(url, sim)| *sim >= floor && !sem.is_hub(url))
+                .filter(|(url, sim, _)| *sim >= floor && !sem.is_hub(url))
                 .collect();
             if !near.is_empty() {
                 // da URL para o documento, aplicando os mesmos filtros/frases/exclusões
                 let terms: Vec<Term> = near
                     .iter()
-                    .map(|(u, _)| Term::from_field_text(f.url, u))
+                    .map(|(u, _, _)| Term::from_field_text(f.url, u))
                     .collect();
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> =
                     filters.iter().map(|(o, q)| (*o, q.box_clone())).collect();
@@ -481,13 +484,14 @@ impl SearchService {
                     }
                 }
                 let mut rank = 0;
-                for (url, sim) in near {
+                for (url, sim, chunk) in near {
                     let Some(addr) = by_url.get(&url).copied() else {
                         continue;
                     };
                     if let Some(c) = cands.iter_mut().find(|c| c.addr == addr) {
                         c.sem_rank = Some(rank);
                         c.sim = Some(sim);
+                        c.chunk = Some(chunk);
                     } else {
                         sem_only += 1;
                         cands.push(Candidate {
@@ -496,6 +500,7 @@ impl SearchService {
                             bm25: None,
                             sem_rank: Some(rank),
                             sim: Some(sim),
+                            chunk: Some(chunk),
                         });
                     }
                     rank += 1;
@@ -555,11 +560,19 @@ impl SearchService {
         for (score, c, doc, url, host, host_rank, click_boost, relevance) in
             scored.into_iter().skip(offset).take(limit)
         {
-            let snippet = snippets
-                .as_ref()
-                .map(|g| g.snippet_from_doc(&doc))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_html())
+            // só da semântica: o trecho que aproximou a página da busca
+            let chunk_snippet = (c.bm25_rank.is_none())
+                .then_some(c.chunk)
+                .flatten()
+                .and_then(|n| chunk_snippet(&get(&doc, f.body), n, &parsed.words));
+            let snippet = chunk_snippet
+                .or_else(|| {
+                    snippets
+                        .as_ref()
+                        .map(|g| g.snippet_from_doc(&doc))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_html())
+                })
                 .unwrap_or_else(|| {
                     let d = get(&doc, f.description);
                     let src = if d.is_empty() { get(&doc, f.body) } else { d };
@@ -857,6 +870,79 @@ fn regex_escape(s: &str) -> String {
     o
 }
 
+/// Snippet do trecho `n` (mesmos limites dos vetores), ~220 caracteres a partir de um começo
+/// de frase, com as palavras da busca em <b>.
+fn chunk_snippet(body: &str, n: usize, words: &[String]) -> Option<String> {
+    let spans = crate::embed::chunk_spans(body, n + 1);
+    let (a, b) = *spans.get(n)?;
+    let text = body[a..b].trim();
+    let wanted: Vec<String> = words
+        .iter()
+        .map(|w| crate::vocab::fold(w))
+        .filter(|w| w.len() > 2)
+        .collect();
+    // começos de frase do trecho
+    let mut starts = vec![0usize];
+    for (i, c) in text.char_indices() {
+        if matches!(c, '.' | '!' | '?') {
+            starts.push(i + c.len_utf8());
+        }
+    }
+    // a primeira frase com uma palavra da busca; senão, a primeira frase inteira do trecho
+    // (os trechos depois do primeiro começam no meio de uma frase)
+    let with_word = starts.iter().copied().find(|&st| {
+        let end = text[st..]
+            .find(['.', '!', '?'])
+            .map(|e| st + e)
+            .unwrap_or(text.len());
+        text[st..end]
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|t| wanted.iter().any(|w| *w == crate::vocab::fold(t)))
+    });
+    let start = with_word.unwrap_or(if n > 0 {
+        starts.get(1).copied().filter(|i| *i < 200).unwrap_or(0)
+    } else {
+        0
+    });
+    let text = text[start..].trim_start();
+    let mut cut: String = text.chars().take(220).collect();
+    if cut.len() < text.len() {
+        if let Some(i) = cut.rfind(' ') {
+            cut.truncate(i);
+        }
+        cut.push('…');
+    }
+    if cut.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(cut.len() + 32);
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        let f = crate::vocab::fold(word);
+        if wanted.iter().any(|w| *w == f) {
+            out.push_str("<b>");
+            out.push_str(&html_escape(word));
+            out.push_str("</b>");
+        } else {
+            out.push_str(&html_escape(word));
+        }
+        word.clear();
+    };
+    for ch in cut.chars() {
+        if ch.is_alphanumeric() {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut out);
+            out.push_str(&html_escape(&ch.to_string()));
+        }
+    }
+    flush(&mut word, &mut out);
+    Some(out)
+}
+
 pub fn html_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -874,6 +960,26 @@ pub fn html_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chunk_snippet_starts_at_sentence_and_bolds_words() {
+        let filler = "Texto de abertura sobre outro assunto qualquer da página. ".repeat(30);
+        let body = format!(
+            "{filler}O pão de queijo mineiro leva polvilho azedo e queijo canastra. Asse em forno quente."
+        );
+        let spans = crate::embed::chunk_spans(&body, 4);
+        let last = spans.len() - 1;
+        let s = super::chunk_snippet(&body, last, &["queijo".into(), "de".into()]).unwrap();
+        assert!(s.contains("<b>queijo</b>"), "{s}");
+        assert!(!s.contains("<b>de</b>"), "palavras curtas não: {s}");
+        assert!(super::chunk_snippet(&body, 9, &[]).is_none());
+        let first = super::chunk_snippet(&body, 0, &[]).unwrap();
+        assert!(
+            first.starts_with("Texto de abertura") && first.ends_with('…'),
+            "{first}"
+        );
+    }
+
     use super::*;
 
     #[test]

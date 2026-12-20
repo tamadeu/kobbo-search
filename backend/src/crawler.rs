@@ -311,7 +311,15 @@ impl Crawler {
                 continue;
             }
             let sem2 = sem.clone();
-            let texts: Vec<String> = items.iter().map(|(_, _, t)| t.clone()).collect();
+            // cada item traz os trechos da página separados por CHUNK_SEP
+            let per_page: Vec<usize> = items
+                .iter()
+                .map(|(_, _, t)| t.split(embed::CHUNK_SEP).count())
+                .collect();
+            let texts: Vec<String> = items
+                .iter()
+                .flat_map(|(_, _, t)| t.split(embed::CHUNK_SEP).map(str::to_owned))
+                .collect();
             let res = tokio::task::spawn_blocking(move || {
                 crate::lower_priority();
                 sem2.embedder.embed(&texts)
@@ -319,8 +327,10 @@ impl Crawler {
             .await;
             match res {
                 Ok(Ok(vecs)) => {
-                    for ((_, url, _), v) in items.iter().zip(vecs) {
-                        if let Err(e) = sem.vectors.add(url, &v) {
+                    let mut it = vecs.into_iter();
+                    for ((_, url, _), n) in items.iter().zip(&per_page) {
+                        let chunks: Vec<Vec<f32>> = it.by_ref().take(*n).collect();
+                        if let Err(e) = sem.vectors.set_chunks(url, &chunks) {
                             warn!(url, "vetor: {e:#}");
                         }
                     }
@@ -343,11 +353,15 @@ impl Crawler {
             anyhow::bail!("índice não aberto")
         };
         let me = self.clone();
+        let chunks = self.cfg.semantic.embed_max_chunks;
         tokio::task::spawn_blocking(move || {
             let mut err = None;
             let n = svc.for_each_doc(|url, t, d, b| {
                 if err.is_none() {
-                    if let Err(e) = me.store.enqueue_embed(url, &embed::passage_text(t, d, b)) {
+                    if let Err(e) = me
+                        .store
+                        .enqueue_embed(url, &embed::queue_text(t, d, b, chunks))
+                    {
                         err = Some(e);
                     }
                 }
@@ -1119,7 +1133,12 @@ impl Crawler {
                 if self.cfg.semantic.semantic {
                     self.store.enqueue_embed(
                         final_url.as_str(),
-                        &embed::passage_text(title, desc, &parsed.text),
+                        &embed::queue_text(
+                            title,
+                            desc,
+                            &parsed.text,
+                            self.cfg.semantic.embed_max_chunks,
+                        ),
                     )?;
                 }
                 self.indexer.upsert(&IndexDoc {

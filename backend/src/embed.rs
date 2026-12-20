@@ -224,6 +224,94 @@ impl Embedder {
 }
 
 /// Texto do documento para o embedding (o modelo corta em `max_tokens`).
+/// Tamanho alvo de um trecho (≈ 300 tokens do e5, cabe com folga nos 512).
+pub const CHUNK_CHARS: usize = 1200;
+/// Sobreposição entre trechos vizinhos, para uma frase cortada não se perder.
+const CHUNK_OVERLAP: usize = 150;
+/// Separador dos trechos de uma página na fila de embeddings.
+pub const CHUNK_SEP: char = '\u{1e}';
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Trechos do corpo, em bytes: até `max`, cortados em fim de frase quando dá.
+/// Determinístico: o snippet usa os mesmos limites que geraram os vetores.
+pub fn chunk_spans(body: &str, max: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let len = body.len();
+    let mut start = 0usize;
+    while start < len && out.len() < max.max(1) {
+        let hard = floor_boundary(body, start + CHUNK_CHARS);
+        let end = if hard >= len {
+            len
+        } else {
+            // último fim de frase depois da metade do trecho; senão, último espaço
+            let window = &body[start..hard];
+            let min = CHUNK_CHARS / 2;
+            let cut = window
+                .char_indices()
+                .filter(|(i, c)| *i >= min && matches!(c, '.' | '!' | '?' | '\n'))
+                .map(|(i, c)| i + c.len_utf8())
+                .last()
+                .or_else(|| window.rfind(' ').filter(|i| *i >= min))
+                .unwrap_or(window.len());
+            start + cut
+        };
+        out.push((start, end));
+        if end >= len {
+            break;
+        }
+        // próximo começa um pouco antes, num espaço
+        let back = floor_boundary(body, end.saturating_sub(CHUNK_OVERLAP).max(start + 1));
+        let next = body[back..end]
+            .find(' ')
+            .map(|i| back + i + 1)
+            .unwrap_or(end);
+        start = next.max(start + 1);
+        while start < len && !body.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    out
+}
+
+/// Textos para embedding: o primeiro trecho leva título e descrição; os outros, o título
+/// (contexto do assunto). Uma página curta gera um trecho só.
+pub fn passages(title: &str, description: &str, body: &str, max: usize) -> Vec<String> {
+    let spans = chunk_spans(body, max);
+    if spans.is_empty() {
+        return vec![passage_text(title, description, "")];
+    }
+    spans
+        .iter()
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let mut s = String::from("passage: ");
+            let t = title.trim();
+            if !t.is_empty() {
+                s.push_str(t);
+                s.push_str(". ");
+            }
+            if i == 0 && !description.trim().is_empty() {
+                s.push_str(description.trim());
+                s.push_str(". ");
+            }
+            s.push_str(body[*a..*b].trim());
+            s
+        })
+        .collect()
+}
+
+/// Entrada da fila: os trechos juntos (o worker separa).
+pub fn queue_text(title: &str, description: &str, body: &str, max: usize) -> String {
+    passages(title, description, body, max).join(&CHUNK_SEP.to_string())
+}
+
 pub fn passage_text(title: &str, description: &str, body: &str) -> String {
     let mut s = String::from("passage: ");
     for part in [title, description] {
@@ -271,6 +359,35 @@ pub async fn ensure_model(dir: &Path, base_url: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn chunks_cover_long_text_with_overlap_and_sentence_cuts() {
+        let sent = "O vinho tinto seco combina com carnes vermelhas e queijos curados. ";
+        let body = sent.repeat(80); // ~5.400 caracteres
+        let spans = super::chunk_spans(&body, 4);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].0, 0);
+        for w in spans.windows(2) {
+            assert!(w[1].0 < w[0].1, "vizinhos se sobrepõem: {w:?}");
+        }
+        for (a, b) in &spans {
+            assert!(b - a <= super::CHUNK_CHARS);
+            assert!(
+                body[*a..*b].trim_end().ends_with('.'),
+                "corta em fim de frase"
+            );
+        }
+        let short = super::chunk_spans("Texto curto.", 4);
+        assert_eq!(short, vec![(0, 12)]);
+        let p = super::passages("Título", "Desc", &body, 2);
+        assert_eq!(p.len(), 2);
+        assert!(p[0].starts_with("passage: Título. Desc. O vinho"));
+        assert!(p[1].starts_with("passage: Título. "));
+        assert!(!p[1].contains("Desc."));
+        // acentos e emoji no limite não quebram
+        let acc = "ação ".repeat(600);
+        assert!(!super::chunk_spans(&acc, 4).is_empty());
+    }
+
     use super::*;
 
     /// Gera um BERT minúsculo com pesos aleatórios + tokenizer simples, só para testar a

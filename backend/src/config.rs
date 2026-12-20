@@ -342,6 +342,10 @@ pub struct SemanticConfig {
     /// Páginas por lote de embedding
     #[arg(long, env = "EMBED_BATCH", default_value_t = 8)]
     pub embed_batch: usize,
+    /// Trechos por página com vetor próprio (a semântica lê a página inteira até este
+    /// limite; cada trecho custa um embedding)
+    #[arg(long, env = "EMBED_MAX_CHUNKS", default_value_t = 4)]
+    pub embed_max_chunks: usize,
     /// Similaridade mínima (cosseno) para um resultado semântico entrar
     #[arg(long, env = "SEMANTIC_MIN_SIM", default_value_t = 0.85)]
     pub semantic_min_sim: f32,
