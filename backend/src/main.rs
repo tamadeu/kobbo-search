@@ -8,6 +8,7 @@ mod embed;
 mod entities;
 mod eval;
 mod index;
+mod lang;
 mod monitor;
 mod parse;
 mod pubdate;
@@ -407,6 +408,7 @@ impl backup::Snapshot for OfflineSnapshot {
             "hostrank.tsv",
             "pubdates.tsv",
             "quality.tsv",
+            "langs.tsv",
             "synonyms.json",
             settings::FILE,
         ] {
@@ -475,6 +477,9 @@ fn open_search(storage: &config::StorageConfig) -> Result<index::SearchService> 
         )))
         .with_quality(std::sync::Arc::new(quality::QualityIndex::load(
             storage.quality_path(),
+        )))
+        .with_langs(std::sync::Arc::new(lang::LangIndex::load(
+            storage.langs_path(),
         )))
     })
 }

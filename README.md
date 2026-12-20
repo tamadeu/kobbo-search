@@ -246,6 +246,21 @@ Calibrada nas páginas de teste do Readability: matérias de veículos reais fic
 uma nota provisória pelo texto guardado, e a completa vem quando o crawler volta a elas.
 A nota aparece em Admin → Depurar; `/metrics` tem `kobbo_quality_low_pages`.
 
+## Idioma da página
+
+O idioma vem do próprio texto (`backend/src/lang.rs`, whatlang restrito aos 12 idiomas mais
+comuns na web), não só da tag `<html lang>` — muitos temas declaram `en` mesmo com o site em
+português. A tag declarada só desempata quando o texto é curto demais, e mantém a região quando
+concorda (`pt-br` continua `pt-br`). Nas 43 páginas reais do corpus de teste, o acerto foi total,
+inclusive nas que não declaram idioma.
+
+- **Ranking:** página em outro idioma vale 0,8× numa busca em português. Quando a busca já está
+  em outro idioma (palavras como *the*, *how*, *for*, *del*…) ou usa `lang:`, ninguém perde nada.
+- **Filtro `lang:`** usa o idioma detectado nas páginas indexadas a partir desta versão.
+- `$DATA_DIR/langs.tsv` (entra no backup); na primeira execução, as páginas já indexadas são
+  detectadas pelo texto guardado. Admin → Depurar mostra o idioma; `/metrics` tem
+  `kobbo_pages_lang_home` e `kobbo_pages_lang_other`.
+
 ## Sinônimos
 
 Em **Admin → Sinônimos** ficam grupos de termos equivalentes ("celular, smartphone",

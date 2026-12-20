@@ -219,6 +219,8 @@ pub fn parse_html(page_url: &Url, html: &str) -> ParsedPage {
         unique_ratio,
     };
     (out.quality, out.quality_reasons) = crate::quality::score(&features);
+    // idioma pelo texto; a tag declarada só desempata (e mantém a região quando concorda)
+    out.lang = crate::lang::detect(out.title.as_deref(), &out.text, out.lang.as_deref());
     out
 }
 

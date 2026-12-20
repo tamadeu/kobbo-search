@@ -585,6 +585,23 @@ impl Monitor {
                 "gauge",
                 h.iter().sum::<usize>() as f64,
             );
+            let langs = st.search.langs.counts();
+            let pt = langs
+                .iter()
+                .find(|(c, _)| *c == crate::lang::HOME_LANG)
+                .map_or(0, |x| x.1);
+            g(
+                "kobbo_pages_lang_home",
+                "Páginas em português (idioma detectado pelo texto)",
+                "gauge",
+                pt as f64,
+            );
+            g(
+                "kobbo_pages_lang_other",
+                "Páginas em outros idiomas (idioma detectado pelo texto)",
+                "gauge",
+                (langs.iter().map(|x| x.1).sum::<usize>() - pt) as f64,
+            );
             if let Some(sem) = st.search.semantic.get() {
                 g(
                     "kobbo_semantic_hubs",

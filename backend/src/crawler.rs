@@ -53,6 +53,7 @@ pub struct Crawler {
     pub vocab: Arc<Vocab>,
     pub dates: Arc<crate::pubdate::PubDates>,
     pub quality: Arc<crate::quality::QualityIndex>,
+    pub langs: Arc<crate::lang::LangIndex>,
     pub signals: Arc<Signals>,
     embedded: AtomicU64,
     search: OnceLock<Arc<SearchService>>,
@@ -182,6 +183,7 @@ impl Crawler {
         let vocab_path = cfg.storage.vocab_path();
         let dates_path = cfg.storage.pubdates_path();
         let quality_path = cfg.storage.quality_path();
+        let langs_path = cfg.storage.langs_path();
         let blocked: HashSet<String> = store.blocked_hosts()?.into_iter().collect();
         let paused = store.get_meta(META_PAUSED)?.is_some_and(|v| v == b"1");
         if paused {
@@ -218,6 +220,7 @@ impl Crawler {
             vocab: Arc::new(Vocab::load(vocab_path)),
             dates: Arc::new(crate::pubdate::PubDates::load(dates_path)),
             quality: Arc::new(crate::quality::QualityIndex::load(quality_path)),
+            langs: Arc::new(crate::lang::LangIndex::load(langs_path)),
             signals: Arc::new(Signals::default()),
             embedded: AtomicU64::new(0),
             search: OnceLock::new(),
@@ -384,6 +387,7 @@ impl Crawler {
         self.vocab.save();
         self.dates.save();
         self.quality.save();
+        self.langs.save();
         if let Some(s) = self.semantic.get() {
             match s.vectors.save() {
                 Ok(true) => debug!(vetores = s.vectors.len(), "índice vetorial gravado"),
@@ -707,6 +711,7 @@ impl Crawler {
             )?
             .with_dates(self.dates.clone())
             .with_quality(self.quality.clone())
+            .with_langs(self.langs.clone())
             .with_synonyms(Arc::new(crate::synonyms::Synonyms::load(
                 self.cfg.storage.synonyms_path(),
             ))),
@@ -738,6 +743,29 @@ impl Crawler {
                 info!(
                     paginas = n.unwrap_or(0),
                     "notas de qualidade provisórias calculadas"
+                );
+            });
+        }
+
+        // idiomas vazios com índice cheio (1ª execução desta versão): detecta pelo texto guardado
+        // das páginas já indexadas; sem certeza, fica a tag declarada que está no índice
+        if self.langs.len() == 0 && svc.num_docs() > 0 {
+            let (li, s2) = (self.langs.clone(), svc.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::lower_priority();
+                let n = s2.for_each_doc(|url, title, _, body| {
+                    let sample = format!("{title}. {body}");
+                    if let Some(code) = crate::lang::detect_text(&sample) {
+                        li.set(url, Some(code));
+                    }
+                });
+                li.save();
+                let pt = li.get_count(crate::lang::HOME_LANG);
+                info!(
+                    paginas = n.unwrap_or(0),
+                    detectadas = li.len(),
+                    em_portugues = pt,
+                    "idiomas das páginas detectados pelo texto"
                 );
             });
         }
@@ -1200,6 +1228,7 @@ impl Crawler {
                 self.vocab.add_document(title, desc, &parsed.text);
                 self.dates.set(final_url.as_str(), parsed.published);
                 self.quality.set(final_url.as_str(), parsed.quality);
+                self.langs.set(final_url.as_str(), parsed.lang.as_deref());
                 if self.cfg.semantic.semantic {
                     self.store.enqueue_embed(
                         final_url.as_str(),
@@ -1400,6 +1429,7 @@ impl crate::backup::Snapshot for Crawler {
             "hostrank.tsv",
             "pubdates.tsv",
             "quality.tsv",
+            "langs.tsv",
             "synonyms.json",
             crate::settings::FILE,
         ] {

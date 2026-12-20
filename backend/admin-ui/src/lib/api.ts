@@ -134,6 +134,7 @@ export type Hit = {
   host_rank: number
   click_boost: number
   quality?: number | null
+  lang?: string | null
   published?: number | null
 }
 
