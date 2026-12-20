@@ -226,6 +226,16 @@ kobbo-search entities import ./amostra.json.gz       # importação única (arqu
 kobbo-search entities lookup "quem foi santos dumont" # mostra a ficha que a busca mostraria
 ```
 
+## Sinônimos
+
+Em **Admin → Sinônimos** ficam grupos de termos equivalentes ("celular, smartphone",
+"cnh, carteira de motorista"). Valem nos dois sentidos na busca por palavras: quem busca um acha
+páginas que usam o outro; o termo digitado pesa um pouco mais (sinônimo 0,85). Expressões de até
+4 palavras, sem diferença de acento ou maiúscula; um termo só pode estar em um grupo. A página
+mostra as buscas sem resultado dos últimos 30 dias (onde costuma faltar um sinônimo) e testa uma
+busca com e sem os sinônimos. Ficam em `$DATA_DIR/synonyms.json` (entra no backup) e valem na
+hora, sem reiniciar.
+
 ## Data de publicação
 
 O crawler lê a data de publicação de cada página: metadados de artigo

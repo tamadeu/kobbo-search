@@ -17,8 +17,8 @@ use crate::vocab::{Vocab, fold};
 use tantivy::DocAddress;
 use tantivy::collector::{Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, QueryParser, RegexQuery,
-    TermQuery, TermSetQuery,
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser,
+    RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
@@ -205,6 +205,8 @@ pub struct SearchResults {
 
 /// Candidatos do BM25 e da semântica que entram na fusão.
 const BM25_CANDIDATES: usize = 200;
+/// Peso de um sinônimo em relação ao termo digitado.
+const SYNONYM_WEIGHT: f32 = 0.85;
 /// Com filtro de data, mais candidatos: muitos caem fora do período.
 const BM25_CANDIDATES_DATED: usize = 1000;
 
@@ -217,6 +219,8 @@ pub struct SearchOpts {
     pub when: Option<crate::pubdate::Recency>,
     /// uso interno: a busca original pedia notícia (os marcadores já saíram do texto)
     pub news: bool,
+    /// ignora os sinônimos (comparação no admin)
+    pub no_synonyms: bool,
 }
 const SEMANTIC_CANDIDATES: usize = 100;
 /// Reciprocal Rank Fusion
@@ -260,6 +264,7 @@ pub struct SearchService {
     pub vocab: Arc<Vocab>,
     pub signals: Arc<Signals>,
     pub dates: Arc<crate::pubdate::PubDates>,
+    pub synonyms: Arc<crate::synonyms::Synonyms>,
 }
 
 struct Candidate {
@@ -295,6 +300,7 @@ impl SearchService {
             vocab,
             signals,
             dates: Arc::new(crate::pubdate::PubDates::empty()),
+            synonyms: Arc::new(crate::synonyms::Synonyms::empty()),
         })
     }
 
@@ -312,6 +318,12 @@ impl SearchService {
     }
 
     /// Similaridade mínima da semântica agora (`None` sem busca semântica carregada).
+    /// Sinônimos editados no admin.
+    pub fn with_synonyms(mut self, s: Arc<crate::synonyms::Synonyms>) -> Self {
+        self.synonyms = s;
+        self
+    }
+
     /// Índice das datas de publicação (o crawler atualiza).
     pub fn with_dates(mut self, dates: Arc<crate::pubdate::PubDates>) -> Self {
         self.dates = dates;
@@ -442,7 +454,7 @@ impl SearchService {
         } else if parsed.text.split(' ').any(|t| t == "OR") {
             Some(qp.parse_query_lenient(&parsed.text).0)
         } else {
-            Some(self.tolerant_query(parsed, &qp))
+            Some(self.tolerant_query(parsed, &qp, !opts.no_synonyms))
         };
         let mut bm25_clauses: Vec<(Occur, Box<dyn Query>)> =
             filters.iter().map(|(o, q)| (*o, q.box_clone())).collect();
@@ -668,20 +680,29 @@ impl SearchService {
     /// - erro de digitação: 1 letra a partir de 5 letras, 2 a partir de 9
     /// O termo exato pontua pelo BM25; as variações somam um peso pequeno e constante,
     /// então páginas com a palavra exata continuam na frente.
-    fn tolerant_query(&self, parsed: &ParsedQuery, qp: &QueryParser) -> Box<dyn Query> {
+    fn tolerant_query(
+        &self,
+        parsed: &ParsedQuery,
+        qp: &QueryParser,
+        synonyms: bool,
+    ) -> Box<dyn Query> {
         let f = self.fields;
         let Some(mut analyzer) = self.index.tokenizers().get(TOKENIZER) else {
             return qp.parse_query_lenient(&parsed.text).0;
         };
         let fields = [(f.title, 3.0f32), (f.description, 1.5), (f.body, 1.0)];
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
-        let last = parsed.words.len().saturating_sub(1);
-        for (wi, word) in parsed.words.iter().enumerate() {
+        let mut tokens_of = |text: &str| -> Vec<String> {
             let mut toks = vec![];
-            let mut ts = analyzer.token_stream(word);
+            let mut ts = analyzer.token_stream(text);
             while ts.advance() {
                 toks.push(ts.token().text.clone());
             }
+            toks
+        };
+        let last = parsed.words.len().saturating_sub(1);
+        // uma palavra digitada: exata, prefixo (última palavra) e erro de digitação
+        let word_clauses = |toks: Vec<String>, wi: usize| -> Vec<(Occur, Box<dyn Query>)> {
+            let mut out: Vec<(Occur, Box<dyn Query>)> = vec![];
             for tok in toks {
                 let n = tok.chars().count();
                 let mut alts: Vec<(Occur, Box<dyn Query>)> = vec![];
@@ -717,7 +738,76 @@ impl SearchService {
                         ));
                     }
                 }
-                clauses.push((Occur::Must, Box::new(BooleanQuery::new(alts))));
+                out.push((
+                    Occur::Must,
+                    Box::new(BooleanQuery::new(alts)) as Box<dyn Query>,
+                ));
+            }
+            out
+        };
+        // um sinônimo: termo exato ou expressão (frase), com peso um pouco menor
+        let variant = |toks: Vec<String>| -> Option<Box<dyn Query>> {
+            if toks.is_empty() {
+                return None;
+            }
+            let mut alts: Vec<(Occur, Box<dyn Query>)> = vec![];
+            for (field, boost) in fields {
+                let q: Box<dyn Query> = if toks.len() == 1 {
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(field, &toks[0]),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    ))
+                } else {
+                    Box::new(PhraseQuery::new(
+                        toks.iter()
+                            .map(|t| Term::from_field_text(field, t))
+                            .collect(),
+                    ))
+                };
+                alts.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(q, SYNONYM_WEIGHT * boost)),
+                ));
+            }
+            Some(Box::new(BooleanQuery::new(alts)))
+        };
+
+        let plan = if synonyms {
+            self.synonyms.plan(&parsed.words)
+        } else {
+            (0..parsed.words.len())
+                .map(crate::synonyms::Segment::Word)
+                .collect()
+        };
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
+        for seg in plan {
+            match seg {
+                crate::synonyms::Segment::Word(wi) => {
+                    let toks = tokens_of(&parsed.words[wi]);
+                    clauses.extend(word_clauses(toks, wi));
+                }
+                crate::synonyms::Segment::Synonym {
+                    start, end, others, ..
+                } => {
+                    // como digitado: todas as palavras, como sempre
+                    let mut typed: Vec<(Occur, Box<dyn Query>)> = vec![];
+                    for wi in start..end {
+                        let toks = tokens_of(&parsed.words[wi]);
+                        typed.extend(word_clauses(toks, wi));
+                    }
+                    let mut any: Vec<(Occur, Box<dyn Query>)> = vec![];
+                    if !typed.is_empty() {
+                        any.push((Occur::Should, Box::new(BooleanQuery::new(typed))));
+                    }
+                    for o in others {
+                        if let Some(q) = variant(tokens_of(&o)) {
+                            any.push((Occur::Should, q));
+                        }
+                    }
+                    if !any.is_empty() {
+                        clauses.push((Occur::Must, Box::new(BooleanQuery::new(any))));
+                    }
+                }
             }
         }
         for p in &parsed.phrases {

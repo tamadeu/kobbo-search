@@ -701,7 +701,10 @@ impl Crawler {
                 self.signals.clone(),
                 self.semantic.clone(),
             )?
-            .with_dates(self.dates.clone()),
+            .with_dates(self.dates.clone())
+            .with_synonyms(Arc::new(crate::synonyms::Synonyms::load(
+                self.cfg.storage.synonyms_path(),
+            ))),
         );
         let _ = self.search.set(svc.clone());
 
@@ -1361,6 +1364,7 @@ impl crate::backup::Snapshot for Crawler {
             "vocab.tsv",
             "hostrank.tsv",
             "pubdates.tsv",
+            "synonyms.json",
             crate::settings::FILE,
         ] {
             let p = storage.data_dir.join(f);

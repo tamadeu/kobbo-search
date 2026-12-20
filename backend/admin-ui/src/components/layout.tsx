@@ -9,7 +9,7 @@ import {
   LogOut,
   PanelLeft,
   Search,
-  SearchCode, ClipboardCheck } from "lucide-react"
+  SearchCode, ClipboardCheck, ArrowRightLeft } from "lucide-react"
 import { useQueryClient } from "@tanstack/react-query"
 import { api, type Me } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -42,6 +42,7 @@ const NAV: { label: string; items: NavItem[] }[] = [
       { to: "/buscas", label: "Buscas", icon: Search },
       { to: "/depurar", label: "Depurar", icon: SearchCode },
       { to: "/avaliacao", label: "Avaliação", icon: ClipboardCheck },
+      { to: "/sinonimos", label: "Sinônimos", icon: ArrowRightLeft },
     ],
   },
   {

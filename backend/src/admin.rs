@@ -136,6 +136,8 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/api/eval/judge", post(eval_judge))
         .route("/admin/api/eval/run", post(eval_run))
         .route("/admin/api/eval/min_sim", post(eval_min_sim))
+        .route("/admin/api/synonyms", get(synonyms_get).put(synonyms_put))
+        .route("/admin/api/synonyms/test", get(synonyms_test))
         .route("/admin", get(spa_index))
         .route("/admin/", get(spa_index))
         .route("/admin/{*path}", get(spa_file))
@@ -524,6 +526,118 @@ async fn search_debug(
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+// ---------------- sinônimos ----------------
+
+/// Grupos atuais e as buscas sem resultado dos últimos 30 dias (onde faltam sinônimos).
+async fn synonyms_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    require!(st, headers);
+    let zero: Vec<serde_json::Value> = if st.ch.enabled() {
+        let db = st.ch.database();
+        st.ch
+            .query_tsv(format!(
+                "SELECT any(query), count() c FROM {db}.search_log \
+                 WHERE ts > now() - INTERVAL 30 DAY AND page = 1 AND results = 0 \
+                 GROUP BY norm ORDER BY c DESC LIMIT 40"
+            ))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.len() >= 2)
+            .map(|r| json!({ "query": r[0], "count": r[1].parse::<u64>().unwrap_or(0) }))
+            .collect()
+    } else {
+        vec![]
+    };
+    no_store(json!({
+        "groups": st.search.synonyms.groups(),
+        "zero_results": zero,
+        "clickhouse": st.ch.enabled(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SynonymsBody {
+    groups: Vec<Vec<String>>,
+}
+
+async fn synonyms_put(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SynonymsBody>,
+) -> Response {
+    require!(st, headers);
+    let syn = st.search.synonyms.clone();
+    match tokio::task::spawn_blocking(move || syn.set(b.groups)).await {
+        Ok(Ok(groups)) => {
+            info!(grupos = groups.len(), "sinônimos atualizados no admin");
+            no_store(json!({ "ok": true, "groups": groups, "message": "Sinônimos salvos." }))
+        }
+        Ok(Err(e)) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("gravando sinônimos: {e:#}"),
+        ),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// A mesma busca com e sem sinônimos.
+async fn synonyms_test(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQ>,
+) -> Response {
+    require!(st, headers);
+    let query = q.q.trim().chars().take(300).collect::<String>();
+    if query.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "busca vazia");
+    }
+    let svc = st.search.clone();
+    let q2 = query.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let with = svc.search_with(&q2, 0, 5, crate::index::SearchOpts::default())?;
+        let without = svc.search_with(
+            &q2,
+            0,
+            5,
+            crate::index::SearchOpts {
+                no_synonyms: true,
+                ..Default::default()
+            },
+        )?;
+        let words = crate::query::parse(&q2).words;
+        let used: Vec<serde_json::Value> = svc
+            .synonyms
+            .plan(&words)
+            .into_iter()
+            .filter_map(|s| match s {
+                crate::synonyms::Segment::Synonym { typed, others, .. } => {
+                    Some(json!({ "typed": typed, "others": others }))
+                }
+                _ => None,
+            })
+            .collect();
+        anyhow::Ok((with, without, used))
+    })
+    .await;
+    let (with, without, used) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let brief = |r: &crate::index::SearchResults| {
+        json!({
+            "total": r.total,
+            "hits": r.hits.iter().map(|h| json!({ "title": h.title, "url": h.url, "host": h.host })).collect::<Vec<_>>(),
+        })
+    };
+    no_store(json!({
+        "query": query,
+        "expanded": used,
+        "with": brief(&with),
+        "without": brief(&without),
+    }))
 }
 
 // ---------------- avaliação ----------------
