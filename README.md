@@ -365,6 +365,16 @@ O container trata `SIGTERM`: termina as requisições em andamento, fecha e envi
 
 ## Comportamento do crawler
 
+**Conteúdo principal.** O texto indexado (busca, trechos, embeddings e detecção de duplicatas)
+é só o conteúdo da página, sem menu, cabeçalho, rodapé, barras laterais, banners de cookie,
+botões de compartilhar e listas de "leia também". A extração (`backend/src/parse.rs`) segue a
+linha do Readability e do jusText: usa `<main>`/`<article>` quando a página declara, descarta
+a moldura (por tag, `role` e nomes de classe) e fica com os blocos de texto corrido; se sobrar
+quase nada (página só de links), vale o texto completo. Nas páginas de teste do Mozilla
+Readability, a precisão foi de 60% para 94% com 97% do conteúdo mantido
+(`RDB_DIR=<pasta> cargo test --release readability_corpus -- --ignored --nocapture`).
+Páginas já indexadas mudam quando o crawler volta a elas.
+
 O User-Agent aponta para **search.kobbo.com.br/bot**, página do `web/` que explica a donos de
 site o que o KobboBot faz e como bloqueá-lo. Defina `BOT_CONTACT_EMAIL` no app web para mostrar
 um contato. O `web/` também serve um `robots.txt` que tira as páginas de resultados do índice

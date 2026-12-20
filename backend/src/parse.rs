@@ -173,8 +173,16 @@ pub fn parse_html(page_url: &Url, html: &str) -> ParsedPage {
         .select(&SEL_BODY)
         .next()
         .unwrap_or_else(|| doc.root_element());
-    let mut text = String::new();
-    collect_text(root, &mut text);
+    // conteúdo principal (sem menu, cabeçalho, rodapé, barras laterais...); se sobrar quase
+    // nada (página inicial só de links, por exemplo), vale o texto completo
+    let main = extract_main(root, &doc);
+    let text = if main.chars().count() >= MAIN_MIN_CHARS {
+        main
+    } else {
+        let mut full = String::new();
+        collect_text(root, &mut full);
+        full
+    };
     // páginas de erro e de diagnóstico costumam mostrar o user agent de quem acessou;
     // sem isso o nome do próprio robô vira conteúdo indexado
     out.text = clean(&strip_bot_signature(&text));
@@ -272,6 +280,336 @@ fn collect_text(el: ElementRef, out: &mut String) {
     }
 }
 
+// ---------------- conteúdo principal ----------------
+
+/// Abaixo disso a extração desiste e usa o texto completo da página.
+const MAIN_MIN_CHARS: usize = 150;
+/// Área principal declarada (`<main>`, `<article>`...) só vale com pelo menos isto de texto.
+const MAIN_AREA_MIN_CHARS: usize = 300;
+
+static SEL_MAIN_AREA: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(
+        "[itemprop=articleBody], article, main, [role=main], #main-content, #conteudo, #content-core",
+    )
+    .unwrap()
+});
+
+/// Tags que são moldura da página, não conteúdo.
+const FRAME_TAGS: &[&str] = &[
+    "header", "footer", "aside", "form", "nav", "menu", "button", "select", "dialog",
+];
+const FRAME_ROLES: &[&str] = &[
+    "navigation",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "search",
+    "menu",
+    "menubar",
+    "dialog",
+    "alert",
+];
+/// Pedaços de classe/id que indicam moldura (adaptado do Readability).
+const UNLIKELY: &[&str] = &[
+    "menu",
+    "nav",
+    "footer",
+    "rodape",
+    "header",
+    "cabecalho",
+    "sidebar",
+    "barra-lateral",
+    "breadcrumb",
+    "migalha",
+    "cookie",
+    "gdpr",
+    "lgpd",
+    "consent",
+    "banner",
+    "social",
+    "share",
+    "compartilh",
+    "related",
+    "relacionad",
+    "leia-tambem",
+    "veja-tambem",
+    "comment",
+    "comentario",
+    "newsletter",
+    "subscribe",
+    "assine",
+    "popup",
+    "modal",
+    "promo",
+    "sponsor",
+    "patrocin",
+    "advert",
+    "publicidade",
+    "anuncio",
+    "skyscraper",
+    "widget",
+    "pagination",
+    "paginacao",
+    "pager",
+    "toolbar",
+    "login",
+    "signup",
+    "skip-link",
+    "sr-only",
+    "screen-reader",
+    "visually-hidden",
+    "dropdown",
+    "mega",
+    "acessibilidade",
+];
+/// ... a menos que também indiquem conteúdo.
+const LIKELY: &[&str] = &[
+    "article", "artigo", "content", "conteudo", "main", "post", "entry", "texto", "story",
+    "materia", "body",
+];
+
+fn is_frame(e: &scraper::node::Element) -> bool {
+    let name = e.name();
+    if FRAME_TAGS.contains(&name) {
+        return true;
+    }
+    if e.attr("aria-hidden") == Some("true") || e.attr("hidden").is_some() {
+        return true;
+    }
+    if let Some(r) = e.attr("role") {
+        if FRAME_ROLES.contains(&r.trim().to_ascii_lowercase().as_str()) {
+            return true;
+        }
+    }
+    if matches!(name, "body" | "html" | "main" | "article") {
+        return false;
+    }
+    let mut tokens: Vec<String> = vec![];
+    for a in ["class", "id"] {
+        if let Some(v) = e.attr(a) {
+            tokens.extend(v.split_ascii_whitespace().map(|t| t.to_ascii_lowercase()));
+        }
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+    has_word(&tokens, UNLIKELY) && !has_word(&tokens, LIKELY)
+}
+
+/// Algum token de classe/id tem a palavra: inteira (`leia-tambem`) ou como parte separada por
+/// `-`/`_` que começa com ela (`site-header`, `menu_principal`, `compartilhar`). Assim
+/// `canvas` não casa com `nav`, nem `subheader` com `header`.
+fn has_word(tokens: &[String], words: &[&str]) -> bool {
+    tokens.iter().any(|t| {
+        words.iter().any(|w| {
+            if w.contains('-') {
+                t.contains(w)
+            } else {
+                t.split(['-', '_']).any(|p| p.starts_with(w))
+            }
+        })
+    })
+}
+
+/// Moldura de verdade é pequena: um elemento com muito texto (a matéria inteira dentro de uma
+/// div com nome infeliz) não é descartado.
+const FRAME_MAX_CHARS: usize = 2_500;
+
+fn frame_sized(el: ElementRef) -> bool {
+    let mut n = 0usize;
+    for t in el.text() {
+        n += t.trim().len();
+        if n > FRAME_MAX_CHARS {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct Block {
+    text: String,
+    link_chars: usize,
+    heading: bool,
+    frame: bool,
+}
+
+struct Walker {
+    blocks: Vec<Block>,
+    cur: Block,
+    in_link: usize,
+    frame_depth: usize,
+    total: usize,
+}
+
+impl Walker {
+    fn flush(&mut self) {
+        let mut b = std::mem::take(&mut self.cur);
+        let t = clean(&b.text);
+        if !t.is_empty() {
+            self.total += t.len();
+            b.text = t;
+            self.blocks.push(b);
+        }
+    }
+
+    fn walk(&mut self, el: ElementRef) {
+        for child in el.children() {
+            if self.total > MAX_TEXT_CHARS * 2 {
+                return;
+            }
+            match child.value() {
+                Node::Text(t) => {
+                    if self.cur.text.is_empty() {
+                        self.cur.frame = self.frame_depth > 0;
+                    }
+                    self.cur.text.push_str(t);
+                    if self.in_link > 0 {
+                        self.cur.link_chars += t.trim().chars().count();
+                    }
+                }
+                Node::Element(e) => {
+                    let name = e.name();
+                    if SKIP_TAGS.contains(&name) || has_skip_class(e) {
+                        continue;
+                    }
+                    let Some(child_el) = ElementRef::wrap(child) else {
+                        continue;
+                    };
+                    let block = BLOCK_TAGS.contains(&name)
+                        || matches!(
+                            name,
+                            "ul" | "ol"
+                                | "table"
+                                | "main"
+                                | "aside"
+                                | "form"
+                                | "figure"
+                                | "figcaption"
+                                | "dl"
+                        );
+                    let frame =
+                        is_frame(e) && (FRAME_TAGS.contains(&name) || frame_sized(child_el));
+                    if block || frame {
+                        self.flush();
+                    }
+                    if frame {
+                        self.frame_depth += 1;
+                    }
+                    let link = name == "a";
+                    if link {
+                        self.in_link += 1;
+                    }
+                    if matches!(name, "h1" | "h2" | "h3" | "h4") {
+                        self.cur.heading = true;
+                    }
+                    self.walk(child_el);
+                    if link {
+                        self.in_link -= 1;
+                    }
+                    if frame {
+                        self.flush();
+                        self.frame_depth -= 1;
+                    }
+                    if block {
+                        self.flush();
+                    } else if !INLINE_TAGS.contains(&name) {
+                        self.cur.text.push(' ');
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Texto do conteúdo principal: blocos com frases de verdade, sem moldura nem listas de links.
+fn extract_main(body: ElementRef, doc: &Html) -> String {
+    // área principal declarada, se tiver texto suficiente (a maior delas)
+    let area = doc
+        .select(&SEL_MAIN_AREA)
+        .map(|a| (a.text().map(|t| t.trim().len()).sum::<usize>(), a))
+        .filter(|(n, _)| *n >= MAIN_AREA_MIN_CHARS)
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, a)| a);
+    let mut w = Walker {
+        blocks: vec![],
+        cur: Block::default(),
+        in_link: 0,
+        frame_depth: 0,
+        total: 0,
+    };
+    w.walk(area.unwrap_or(body));
+    w.flush();
+    classify(&w.blocks, area.is_some())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Class {
+    Good,
+    Bad,
+    Short,
+}
+
+fn class_of(b: &Block) -> Class {
+    if b.frame {
+        return Class::Bad;
+    }
+    let chars = b.text.chars().count().max(1);
+    let link_density = b.link_chars as f32 / chars as f32;
+    if link_density > 0.5 {
+        return Class::Bad;
+    }
+    let words = b.text.split_whitespace().count();
+    let sentence = b.text.contains(['.', '!', '?', ':', ';']);
+    // parágrafos longos podem ter muitos links (Wikipedia); curtos, poucos
+    if (chars >= 200 && link_density < 0.5)
+        || ((chars >= 120 || (words >= 12 && sentence)) && link_density < 0.3)
+    {
+        Class::Good
+    } else {
+        Class::Short
+    }
+}
+
+/// Estilo jusText: blocos bons ficam; curtos ficam quando há bloco bom por perto
+/// (intertítulos, legendas, frases curtas no meio do texto).
+/// Com área principal declarada pelo autor, frases curtas dentro dela também ficam.
+fn classify(blocks: &[Block], in_declared_area: bool) -> String {
+    let cls: Vec<Class> = blocks.iter().map(class_of).collect();
+    let near_good = |i: usize, dir: isize, max: usize| -> bool {
+        let mut j = i as isize;
+        for _ in 0..max {
+            j += dir;
+            if j < 0 || j as usize >= cls.len() {
+                return false;
+            }
+            match cls[j as usize] {
+                Class::Good => return true,
+                Class::Bad => return false,
+                Class::Short => {}
+            }
+        }
+        false
+    };
+    let mut out = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let keep = match cls[i] {
+            Class::Good => true,
+            Class::Bad => false,
+            // intertítulo vale se vier texto logo depois; frase curta, se estiver entre textos
+            Class::Short if in_declared_area => true,
+            Class::Short if b.heading => near_good(i, 1, 2),
+            Class::Short => near_good(i, -1, 2) && near_good(i, 1, 2),
+        };
+        if keep {
+            out.push_str(&b.text);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +677,165 @@ mod tests {
         let html = r#"<meta name="robots" content="noindex, nofollow"><a href="/x">x</a>"#;
         let p = parse_html(&Url::parse("https://s.com/").unwrap(), html);
         assert!(p.noindex && p.nofollow && p.links.is_empty());
+    }
+
+    const PARA: &str = "A prefeitura anunciou nesta segunda-feira um novo programa de coleta seletiva \
+        que vai atender todos os bairros da cidade até o fim do ano, com caminhões elétricos.";
+
+    #[test]
+    fn main_content_drops_menus_footer_and_link_lists() {
+        let html = format!(
+            r##"<html><body>
+            <header class="site-header"><a href="/">Portal</a><div class="menu-principal"><ul>
+              <li><a href="/a">Serviços</a></li><li><a href="/b">Notícias</a></li><li><a href="/c">Órgãos</a></li>
+            </ul></div></header>
+            <div class="cookie-banner">Usamos cookies para melhorar sua experiência. Aceitar</div>
+            <div id="corpo"><h1>Coleta seletiva chega a todos os bairros</h1>
+              <p>{PARA}</p><h2>Como funciona</h2><p>{PARA}</p>
+              <p>Foto: divulgação.</p><p>{PARA}</p>
+              <div class="share-buttons"><a href="/f">Facebook</a> <a href="/w">WhatsApp</a></div>
+              <ul class="leia-tambem"><li><a href="/x">Outra notícia sobre o trânsito da cidade hoje</a></li>
+                <li><a href="/y">Mais uma notícia relacionada que não é o assunto</a></li></ul>
+            </div>
+            <footer>Prefeitura Municipal · Rua das Flores, 100 · Todos os direitos reservados</footer>
+            </body></html>"##
+        );
+        let p = parse_html(&Url::parse("https://cidade.pr.gov.br/n").unwrap(), &html);
+        let t = &p.text;
+        assert!(t.contains("coleta seletiva"), "{t}");
+        assert!(
+            t.contains("Como funciona"),
+            "intertítulo antes de texto fica: {t}"
+        );
+        assert!(
+            t.contains("Foto: divulgação."),
+            "frase curta entre textos fica: {t}"
+        );
+        for junk in [
+            "Serviços",
+            "cookies",
+            "WhatsApp",
+            "trânsito",
+            "direitos reservados",
+        ] {
+            assert!(!t.contains(junk), "{junk:?} não devia estar em: {t}");
+        }
+        // os links continuam indo para a fronteira
+        assert!(p.links.len() >= 7);
+    }
+
+    #[test]
+    fn main_area_wins_when_declared() {
+        let html = format!(
+            r##"<body><div class="lateral"><p>{PARA}</p></div>
+            <main><p>Texto da matéria principal. {PARA}</p><p>{PARA}</p></main></body>"##
+        );
+        let p = parse_html(&Url::parse("https://s.com.br/").unwrap(), &html);
+        assert!(
+            p.text.starts_with("Texto da matéria principal."),
+            "{}",
+            p.text
+        );
+        assert_eq!(p.text.matches("A prefeitura").count(), 2, "{}", p.text);
+    }
+
+    #[test]
+    fn link_only_home_falls_back_to_full_text() {
+        let html = r##"<body><ul><li><a href="/a">Esportes</a></li><li><a href="/b">Política</a></li>
+            <li><a href="/c">Economia</a></li></ul><p>Bem-vindo</p></body>"##;
+        let p = parse_html(&Url::parse("https://s.com.br/").unwrap(), html);
+        assert!(
+            p.text.contains("Esportes") && p.text.contains("Bem-vindo"),
+            "{}",
+            p.text
+        );
+    }
+}
+
+/// Mede a extração com as páginas de teste do Mozilla Readability (fora do CI):
+/// `RDB_DIR=/tmp/rdb cargo test --release readability_corpus -- --ignored --nocapture`
+#[cfg(test)]
+mod corpus {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn words(s: &str) -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for w in crate::vocab::fold(s)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+        {
+            *m.entry(w.to_owned()).or_default() += 1;
+        }
+        m
+    }
+    fn overlap(a: &HashMap<String, usize>, b: &HashMap<String, usize>) -> usize {
+        a.iter()
+            .map(|(k, v)| (*v).min(*b.get(k).unwrap_or(&0)))
+            .sum()
+    }
+
+    #[test]
+    #[ignore]
+    fn readability_corpus() {
+        let dir = std::env::var("RDB_DIR").unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".src.html"))
+            .collect();
+        names.sort();
+        let (mut tn, mut to) = ((0.0, 0.0), (0.0, 0.0));
+        for n in &names {
+            let src = std::fs::read_to_string(format!("{dir}/{n}")).unwrap();
+            let exp_html =
+                std::fs::read_to_string(format!("{dir}/{}", n.replace(".src.", ".exp."))).unwrap();
+            let exp = words(
+                &Html::parse_document(&exp_html)
+                    .root_element()
+                    .text()
+                    .collect::<String>(),
+            );
+            let url = Url::parse("https://exemplo.com/a").unwrap();
+            let new = words(&parse_html(&url, &src).text);
+            let doc = Html::parse_document(&src);
+            let body = doc
+                .select(&SEL_BODY)
+                .next()
+                .unwrap_or_else(|| doc.root_element());
+            let mut full = String::new();
+            collect_text(body, &mut full);
+            let old = words(&full);
+            let tot = |m: &HashMap<String, usize>| m.values().sum::<usize>().max(1) as f64;
+            let (rn, pn) = (
+                overlap(&new, &exp) as f64 / tot(&exp),
+                overlap(&new, &exp) as f64 / tot(&new),
+            );
+            let (ro, po) = (
+                overlap(&old, &exp) as f64 / tot(&exp),
+                overlap(&old, &exp) as f64 / tot(&old),
+            );
+            println!(
+                "{:<16} novo: cobertura {:>4.0}% precisão {:>4.0}%   antigo: cobertura {:>4.0}% precisão {:>4.0}%",
+                n.trim_end_matches(".src.html"),
+                rn * 100.0,
+                pn * 100.0,
+                ro * 100.0,
+                po * 100.0
+            );
+            tn.0 += rn;
+            tn.1 += pn;
+            to.0 += ro;
+            to.1 += po;
+        }
+        let k = names.len() as f64;
+        println!(
+            "MÉDIA            novo: cobertura {:>4.0}% precisão {:>4.0}%   antigo: cobertura {:>4.0}% precisão {:>4.0}%",
+            tn.0 / k * 100.0,
+            tn.1 / k * 100.0,
+            to.0 / k * 100.0,
+            to.1 / k * 100.0
+        );
     }
 }
