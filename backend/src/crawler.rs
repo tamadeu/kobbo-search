@@ -120,6 +120,29 @@ pub struct CrawlerStats {
     pub vocab_words: usize,
     pub backup: BackupStatus,
     pub backup_enabled: bool,
+    /// URLs recusadas pela fila: armadilhas, orçamento do site, variações de parâmetros,
+    /// subdomínios demais
+    pub rejected: RejectedCounts,
+}
+
+#[derive(Serialize, Clone, Copy, Default)]
+pub struct RejectedCounts {
+    pub traps: u64,
+    pub host_budget: u64,
+    pub query_variants: u64,
+    pub subdomains: u64,
+}
+
+impl RejectedCounts {
+    pub fn now() -> Self {
+        use crate::trap::*;
+        Self {
+            traps: TRAPS.load(Ordering::Relaxed),
+            host_budget: OVER_HOST_BUDGET.load(Ordering::Relaxed),
+            query_variants: OVER_QUERY_VARIANTS.load(Ordering::Relaxed),
+            subdomains: OVER_SUBDOMAINS.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -134,6 +157,9 @@ pub struct ConfigView {
     pub recrawl_max_days: f64,
     pub follow_sitemaps: bool,
     pub rank_every_secs: u64,
+    pub host_budget: u64,
+    pub query_variants_max: u32,
+    pub max_subdomains: u32,
     pub s3_bucket: String,
     pub data_dir: String,
 }
@@ -279,11 +305,32 @@ impl Crawler {
         });
     }
 
-    /// Bônus de HostRank de um site (`None` se o rank ainda não o conhece).
-    fn host_boost(&self, host: &str) -> Option<f32> {
-        let s = self.search.get()?;
+    /// HostRank de um site: (bônus, `None` se o rank ainda não o conhece; norma, 0 = desconhecido).
+    fn host_rank(&self, host: &str) -> (Option<f32>, f32) {
+        let Some(s) = self.search.get() else {
+            return (None, 0.0);
+        };
         let (norm, boost) = s.ranks.boost(host);
-        (norm > 0.0).then_some(boost)
+        ((norm > 0.0).then_some(boost), norm)
+    }
+
+    /// URLs deste site já na fila, orçamento dele e HostRank (norma).
+    pub fn host_budget(&self, host: &str) -> anyhow::Result<(u64, u64, f32)> {
+        let (_, norm) = self.host_rank(host);
+        Ok((
+            self.store.host_count(host)?,
+            self.limits().budget_for(norm),
+            norm,
+        ))
+    }
+
+    /// Limites por site (armadilhas, orçamento, parâmetros, subdomínios).
+    fn limits(&self) -> crate::trap::Limits {
+        crate::trap::Limits {
+            host_budget: self.cfg.host_budget,
+            query_variants: self.cfg.query_variants_max,
+            subdomains: self.cfg.max_subdomains,
+        }
     }
 
     pub fn rerank_status(&self) -> String {
@@ -555,6 +602,7 @@ impl Crawler {
             vocab_words: self.vocab.len(),
             backup: self.backup_status.read().unwrap().clone(),
             backup_enabled: self.s3.is_some(),
+            rejected: RejectedCounts::now(),
         }
     }
 
@@ -571,6 +619,9 @@ impl Crawler {
             recrawl_max_days: c.recrawl_max_days,
             follow_sitemaps: c.follow_sitemaps,
             rank_every_secs: c.rank_every_secs,
+            host_budget: c.host_budget,
+            query_variants_max: c.query_variants_max,
+            max_subdomains: c.max_subdomains,
             s3_bucket: c.s3.s3_bucket.clone(),
             data_dir: c.storage.data_dir.display().to_string(),
         }
@@ -1251,23 +1302,25 @@ impl Crawler {
                 .as_deref()
                 .map(|l| crate::lang::base(l) == crate::lang::HOME_LANG),
         };
-        let mut boosts: HashMap<String, Option<f32>> = HashMap::new();
+        let mut ranks: HashMap<String, (Option<f32>, f32)> = HashMap::new();
+        let limits = self.limits();
         for link in &parsed.links {
             if next_depth <= self.cfg.max_depth
                 && urlnorm::host_allowed(link, &self.cfg.allowed_host_suffixes)
                 && !self.is_blocked(link.host_str().unwrap_or_default())
             {
                 let host = link.host_str().unwrap_or_default();
-                let boost = match boosts.get(host) {
+                let (boost, norm) = match ranks.get(host) {
                     Some(b) => *b,
                     None => {
-                        let b = self.host_boost(host);
-                        boosts.insert(host.to_owned(), b);
+                        let b = self.host_rank(host);
+                        ranks.insert(host.to_owned(), b);
                         b
                     }
                 };
                 let bucket = crate::priority::bucket(link, next_depth, src, boost);
-                self.store.enqueue_if_new(link, next_depth, bucket)?;
+                self.store
+                    .enqueue_checked(link, next_depth, bucket, &limits, norm)?;
             }
             if self.ch.enabled() {
                 self.ch.send(Row::Link(LinkRow {
@@ -1285,13 +1338,10 @@ impl Crawler {
         if let Some(canon) = &parsed.canonical {
             if *canon != final_url && canon.host_str() == final_url.host_str() {
                 skip_reason = Some("canonical aponta para outra URL");
-                let bucket = crate::priority::bucket(
-                    canon,
-                    item.depth,
-                    src,
-                    self.host_boost(canon.host_str().unwrap_or_default()),
-                );
-                self.store.enqueue_if_new(canon, item.depth, bucket)?;
+                let (boost, norm) = self.host_rank(canon.host_str().unwrap_or_default());
+                let bucket = crate::priority::bucket(canon, item.depth, src, boost);
+                self.store
+                    .enqueue_checked(canon, item.depth, bucket, &self.limits(), norm)?;
             }
         }
 
@@ -1467,13 +1517,14 @@ impl Crawler {
                 if u.host_str() != Some(host.as_str()) {
                     continue;
                 }
-                let bucket = crate::priority::bucket(
-                    &u,
-                    1,
-                    crate::priority::Source::default(),
-                    self.host_boost(host.as_str()),
-                );
-                if self.store.enqueue_if_new(&u, 1, bucket).unwrap_or(false) {
+                let (boost, norm) = self.host_rank(host.as_str());
+                let bucket =
+                    crate::priority::bucket(&u, 1, crate::priority::Source::default(), boost);
+                if self
+                    .store
+                    .enqueue_checked(&u, 1, bucket, &self.limits(), norm)
+                    .is_ok_and(|e| e == crate::store::Enqueued::Added)
+                {
                     accepted += 1;
                     if accepted >= self.cfg.sitemap_max_urls {
                         break;

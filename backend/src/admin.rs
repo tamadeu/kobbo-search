@@ -128,6 +128,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/api/config", get(config))
         .route("/admin/api/activity", get(activity))
         .route("/admin/api/hosts", get(hosts))
+        .route("/admin/api/host", get(host_info))
         .route("/admin/api/action", post(action))
         .route("/admin/api/search", get(search_debug))
         .route("/admin/api/searches", get(searches))
@@ -369,9 +370,68 @@ async fn activity(
 async fn hosts(State(st): State<AppState>, headers: HeaderMap) -> Response {
     require!(st, headers);
     match crawler_or_err(&st) {
-        Ok(c) => no_store(json!({ "blocked": c.blocked_hosts() })),
+        Ok(c) => no_store(json!({
+            "blocked": c.blocked_hosts(),
+            "rejected": crate::crawler::RejectedCounts::now(),
+            "limits": {
+                "host_budget": c.config_view().host_budget,
+                "query_variants": c.config_view().query_variants_max,
+                "subdomains": c.config_view().max_subdomains,
+            },
+        })),
         Err(r) => r,
     }
+}
+
+#[derive(Deserialize)]
+struct HostQ {
+    host: String,
+}
+
+/// Situação de um site diante dos limites: URLs na fila, orçamento e HostRank.
+async fn host_info(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HostQ>,
+) -> Response {
+    require!(st, headers);
+    let c = match crawler_or_err(&st) {
+        Ok(c) => c.clone(),
+        Err(r) => return r,
+    };
+    let host = q
+        .host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "informe um site");
+    }
+    let h2 = host.clone();
+    match tokio::task::spawn_blocking(move || c.host_budget(&h2)).await {
+        Ok(Ok((queued, budget, norm))) => no_store(json!({
+            "host": host,
+            "domain": crate::trap::domain_of(&host),
+            "queued": queued,
+            "budget": budget,
+            "rank": round3(norm),
+            "blocked": host_blocked(&st, &host),
+        })),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+fn host_blocked(st: &AppState, host: &str) -> bool {
+    st.crawler.as_ref().is_some_and(|c| {
+        c.blocked_hosts()
+            .iter()
+            .any(|b| host == b || host.ends_with(&format!(".{b}")))
+    })
 }
 
 // ---------------- ações ----------------

@@ -27,6 +27,7 @@ mod simhash;
 mod sitemap;
 mod store;
 mod synonyms;
+mod trap;
 mod urlnorm;
 mod vectors;
 mod vocab;

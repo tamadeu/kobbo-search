@@ -606,6 +606,33 @@ impl Monitor {
                     crate::rerank::MS_TOTAL.load(Relaxed) as f64,
                 );
             }
+            {
+                let r = crate::crawler::RejectedCounts::now();
+                for (name, help, v) in [
+                    (
+                        "kobbo_rejected_trap_total",
+                        "URLs recusadas como armadilha",
+                        r.traps,
+                    ),
+                    (
+                        "kobbo_rejected_host_budget_total",
+                        "URLs recusadas pelo orçamento do site",
+                        r.host_budget,
+                    ),
+                    (
+                        "kobbo_rejected_query_variants_total",
+                        "URLs recusadas por variações de parâmetros demais",
+                        r.query_variants,
+                    ),
+                    (
+                        "kobbo_rejected_subdomains_total",
+                        "URLs recusadas por subdomínios demais no domínio",
+                        r.subdomains,
+                    ),
+                ] {
+                    g(name, help, "counter", v as f64);
+                }
+            }
             let langs = st.search.langs.counts();
             let pt = langs
                 .iter()

@@ -246,6 +246,30 @@ andam devagar, mas não param; a sobra vai para as mais altas. A fila do formato
 convertida uma vez, no primeiro start. O painel mostra a fila dividida em alta/média/baixa,
 e `kobbo-search stats` mostra as 8 faixas.
 
+## Armadilhas e limite por site
+
+Alguns sites geram URLs sem fim. Sem limite, um único site desses ocupa a fila inteira
+(`backend/src/trap.rs`, contadores em `store.rs`, CF `budget` do RocksDB).
+
+- **Armadilhas recusadas na hora:**
+  - calendário que avança para o futuro (`/2031/05/`, `?month=2031-05`);
+  - caminho que se repete (`/a/b/a/b`, `/cat/cat/cat`);
+  - mais de 12 níveis de caminho;
+  - mais de 6 parâmetros;
+  - parâmetro com mais de 200 caracteres.
+- **Orçamento por site:** `HOST_BUDGET` URLs na fila (padrão 20.000) para um site sem
+  HostRank. Sites com rank ganham mais: ×(1 + 2·ln(1 + rank)), ~116 mil com rank 10.
+- **Variações de parâmetros do mesmo caminho:** `QUERY_VARIANTS_MAX` (padrão 100). Pega
+  filtros de loja e calendários por parâmetro.
+- **Subdomínios por domínio:** `MAX_SUBDOMAINS` (padrão 300), contra DNS curinga. Um
+  subdomínio que já entrou continua aceitando páginas.
+- Sementes e URLs adicionadas pelo admin não passam pelos limites.
+- As contagens começam quando esta versão sobe; o que já estava na fila fica.
+- **Admin → Hosts:** mostra os limites, quantas URLs foram recusadas por motivo e a consulta
+  de um site (URLs na fila × limite).
+- `/metrics`: `kobbo_rejected_trap_total`, `kobbo_rejected_host_budget_total`,
+  `kobbo_rejected_query_variants_total`, `kobbo_rejected_subdomains_total`.
+
 ## Qualidade da página
 
 Cada página ganha uma nota de 0 a 1 ao ser indexada (`backend/src/quality.rs`), que multiplica

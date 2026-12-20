@@ -277,6 +277,18 @@ pub struct CrawlConfig {
     #[arg(long, env = "SITEMAP_MAX_URLS", default_value_t = 50_000)]
     pub sitemap_max_urls: usize,
 
+    /// URLs que um site sem HostRank pode pôr na fila; sites com rank ganham mais (0 = sem limite)
+    #[arg(long, env = "HOST_BUDGET", default_value_t = 20_000)]
+    pub host_budget: u64,
+
+    /// Variações de parâmetros (?…) do mesmo caminho num site (0 = sem limite)
+    #[arg(long, env = "QUERY_VARIANTS_MAX", default_value_t = 100)]
+    pub query_variants_max: u32,
+
+    /// Subdomínios diferentes por domínio, contra DNS curinga (0 = sem limite)
+    #[arg(long, env = "MAX_SUBDOMAINS", default_value_t = 300)]
+    pub max_subdomains: u32,
+
     /// Para depois de N páginas (0 = sem limite)
     #[arg(long, env = "MAX_PAGES", default_value_t = 0)]
     pub max_pages: u64,

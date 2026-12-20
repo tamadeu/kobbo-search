@@ -31,7 +31,10 @@ const CF_SIMHASH: &str = "simhash";
 const CF_BLOCKED: &str = "blocked";
 const CF_META: &str = "meta";
 const CF_EMBED: &str = "embed_queue";
-const ALL_CFS: [&str; 8] = [
+/// Contadores dos limites por site (URLs por host, subdomínios por domínio, variações de
+/// parâmetros por caminho).
+const CF_BUDGET: &str = "budget";
+const ALL_CFS: [&str; 9] = [
     CF_SEEN,
     CF_FRONTIER,
     CF_PAGES,
@@ -40,7 +43,24 @@ const ALL_CFS: [&str; 8] = [
     CF_BLOCKED,
     CF_META,
     CF_EMBED,
+    CF_BUDGET,
 ];
+
+/// Resultado de `enqueue_checked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    Added,
+    Seen,
+    Rejected(crate::trap::Reject),
+}
+
+fn budget_key(kind: u8, part: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(2 + part.len());
+    k.push(kind);
+    k.push(0);
+    k.extend_from_slice(part);
+    k
+}
 /// Limite de candidatas lidas por banda (bandas muito populares são cortadas).
 const SIMHASH_SCAN_LIMIT: usize = 256;
 
@@ -251,6 +271,99 @@ impl Store {
         );
         self.db.write(batch)?;
         Ok(true)
+    }
+
+    fn get_count(&self, key: &[u8]) -> Result<u64> {
+        Ok(self
+            .db
+            .get_pinned_cf(self.cf(CF_BUDGET), key)?
+            .and_then(|v| v.as_ref().try_into().ok().map(u64::from_le_bytes))
+            .unwrap_or(0))
+    }
+
+    /// Quantas URLs deste host já entraram na fila (desde que os limites existem).
+    pub fn host_count(&self, host: &str) -> Result<u64> {
+        self.get_count(&budget_key(b'h', host.as_bytes()))
+    }
+
+    /// Como `enqueue_if_new`, mas recusa armadilhas e respeita os limites por site.
+    /// `rank_norm`: HostRank normalizado do host (0 = desconhecido).
+    pub fn enqueue_checked(
+        &self,
+        url: &Url,
+        depth: u8,
+        bucket: u8,
+        limits: &crate::trap::Limits,
+        rank_norm: f32,
+    ) -> Result<Enqueued> {
+        use crate::trap::Reject;
+        let key = url_key(url);
+        let _guard = self.enqueue_lock.lock().unwrap();
+        if self.db.get_pinned_cf(self.cf(CF_SEEN), key)?.is_some() {
+            return Ok(Enqueued::Seen);
+        }
+        let reject = |r: Reject| {
+            r.count();
+            Ok(Enqueued::Rejected(r))
+        };
+        if let Some(why) = crate::trap::trap_reason(url) {
+            return reject(Reject::Trap(why));
+        }
+        let host = url.host_str().unwrap_or_default();
+        let hkey = budget_key(b'h', host.as_bytes());
+        let hcount = self.get_count(&hkey)?;
+        let budget = limits.budget_for(rank_norm);
+        if budget > 0 && hcount >= budget {
+            return reject(Reject::HostBudget);
+        }
+        // host novo: conta como subdomínio do domínio dele
+        let domain = crate::trap::domain_of(host);
+        let dkey = (hcount == 0 && limits.subdomains > 0 && domain != host)
+            .then(|| budget_key(b'd', domain.as_bytes()));
+        let dcount = match &dkey {
+            Some(k) => {
+                let n = self.get_count(k)?;
+                if n >= limits.subdomains as u64 {
+                    return reject(Reject::Subdomains);
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        // variações de parâmetros do mesmo caminho
+        let pkey = (url.query().is_some() && limits.query_variants > 0).then(|| {
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            h.update(host.as_bytes());
+            h.update(url.path().as_bytes());
+            budget_key(b'p', &h.digest().to_be_bytes())
+        });
+        let pcount = match &pkey {
+            Some(k) => {
+                let n = self.get_count(k)?;
+                if n >= limits.query_variants as u64 {
+                    return reject(Reject::QueryVariants);
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        let mut batch = WriteBatch::default();
+        batch.put_cf(self.cf(CF_SEEN), key, []);
+        batch.put_cf(
+            self.cf(CF_FRONTIER),
+            self.frontier_key(bucket, now_ms()),
+            Self::frontier_value(url, depth, false),
+        );
+        let budget_cf = self.cf(CF_BUDGET);
+        batch.put_cf(budget_cf, &hkey, (hcount + 1).to_le_bytes());
+        if let (Some(k), Some(n)) = (&dkey, dcount) {
+            batch.put_cf(budget_cf, k, (n + 1).to_le_bytes());
+        }
+        if let (Some(k), Some(n)) = (&pkey, pcount) {
+            batch.put_cf(budget_cf, k, (n + 1).to_le_bytes());
+        }
+        self.db.write(batch)?;
+        Ok(Enqueued::Added)
     }
 
     /// Marca uma URL como vista sem colocá-la na fronteira (ex: destino de redirect).
@@ -614,6 +727,89 @@ mod tests {
             all += g.len();
         }
         assert_eq!(all, 100);
+    }
+
+    #[test]
+    fn limits_and_traps() {
+        use crate::trap::{Limits, Reject};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let lim = Limits {
+            host_budget: 5,
+            query_variants: 3,
+            subdomains: 2,
+        };
+        let u = |x: &str| Url::parse(x).unwrap();
+        // orçamento do host
+        for i in 0..5 {
+            assert_eq!(
+                s.enqueue_checked(&u(&format!("https://a.com.br/{i}")), 1, 3, &lim, 0.0)
+                    .unwrap(),
+                Enqueued::Added
+            );
+        }
+        assert_eq!(
+            s.enqueue_checked(&u("https://a.com.br/x"), 1, 3, &lim, 0.0)
+                .unwrap(),
+            Enqueued::Rejected(Reject::HostBudget)
+        );
+        // com HostRank o orçamento é maior
+        assert_eq!(
+            s.enqueue_checked(&u("https://a.com.br/x"), 1, 3, &lim, 5.0)
+                .unwrap(),
+            Enqueued::Added
+        );
+        assert_eq!(s.host_count("a.com.br").unwrap(), 6);
+        // já vista
+        assert_eq!(
+            s.enqueue_checked(&u("https://a.com.br/x"), 1, 3, &lim, 5.0)
+                .unwrap(),
+            Enqueued::Seen
+        );
+        // variações de parâmetros do mesmo caminho
+        for i in 0..3 {
+            assert_eq!(
+                s.enqueue_checked(&u(&format!("https://b.com.br/l?cor={i}")), 1, 3, &lim, 0.0)
+                    .unwrap(),
+                Enqueued::Added
+            );
+        }
+        assert_eq!(
+            s.enqueue_checked(&u("https://b.com.br/l?cor=9"), 1, 3, &lim, 0.0)
+                .unwrap(),
+            Enqueued::Rejected(Reject::QueryVariants)
+        );
+        // subdomínios (DNS curinga)
+        for sub in ["x", "y"] {
+            assert_eq!(
+                s.enqueue_checked(
+                    &u(&format!("https://{sub}.curinga.com.br/")),
+                    1,
+                    3,
+                    &lim,
+                    0.0
+                )
+                .unwrap(),
+                Enqueued::Added
+            );
+        }
+        assert_eq!(
+            s.enqueue_checked(&u("https://z.curinga.com.br/"), 1, 3, &lim, 0.0)
+                .unwrap(),
+            Enqueued::Rejected(Reject::Subdomains)
+        );
+        // um subdomínio que já existe continua aceitando páginas
+        assert_eq!(
+            s.enqueue_checked(&u("https://x.curinga.com.br/2"), 1, 3, &lim, 0.0)
+                .unwrap(),
+            Enqueued::Added
+        );
+        // armadilha
+        assert!(matches!(
+            s.enqueue_checked(&u("https://c.com.br/a/b/a/b"), 1, 3, &lim, 0.0)
+                .unwrap(),
+            Enqueued::Rejected(Reject::Trap(_))
+        ));
     }
 
     #[test]
