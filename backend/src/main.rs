@@ -1,3 +1,4 @@
+mod accounts;
 mod admin;
 mod answer;
 mod backup;
@@ -10,6 +11,7 @@ mod entities;
 mod eval;
 mod index;
 mod lang;
+mod me_api;
 mod monitor;
 mod parse;
 mod priority;
@@ -30,6 +32,7 @@ mod store;
 mod synonyms;
 mod trap;
 mod urlnorm;
+mod userdata;
 mod vectors;
 mod vocab;
 mod warc;
@@ -231,6 +234,7 @@ async fn run(cli: Cli) -> Result<()> {
             spawn_stall_watch("servidor HTTP");
             server::serve(
                 &addr,
+                storage.data_dir.clone(),
                 svc,
                 None,
                 clickhouse::ClickHouse::disabled(),

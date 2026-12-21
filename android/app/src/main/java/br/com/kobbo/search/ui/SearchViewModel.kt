@@ -3,6 +3,9 @@ package br.com.kobbo.search.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import android.content.Intent
+import br.com.kobbo.search.data.Account
+import br.com.kobbo.search.data.AccountUser
 import br.com.kobbo.search.data.AnswerEvent
 import br.com.kobbo.search.data.AnswerSource
 import br.com.kobbo.search.data.ApiException
@@ -63,14 +66,25 @@ data class UiState(
     val weather: WeatherNow? = null,
     val weatherLoading: Boolean = false,
     val weatherAllowed: Boolean = false,
-)
+    /** quem entrou com a Conta Kobbo (null = sem conta: histórico só no aparelho) */
+    val user: AccountUser? = null,
+    /** login em andamento (Custom Tab aberto ou trocando o código) */
+    val signingIn: Boolean = false,
+    /** aviso curto (ex.: falha no login) */
+    val message: String? = null,
+) {
+    /** Nome da saudação: o da conta, senão o digitado no aparelho. */
+    val displayName: String get() = user?.name?.takeIf { it.isNotBlank() } ?: name
+}
 
 class SearchViewModel(app: Application) : AndroidViewModel(app) {
     private val recentsStore = Recents(app)
     private val profile = Profile(app)
     private val weatherStore = Weather(app)
+    private val account = Account(app)
     private val _state = MutableStateFlow(
         UiState(
+            user = account.user,
             recents = recentsStore.load(),
             name = profile.name,
             askName = !profile.asked,
@@ -88,6 +102,81 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     init {
         loadHome()
         if (weatherStore.hasPermission()) loadWeather()
+        if (account.signedIn) syncHistory()
+    }
+
+    override fun onCleared() {
+        account.dispose()
+    }
+
+    // ---------------- Conta Kobbo ----------------
+
+    /** Intent do login (Custom Tab); null se a Conta Kobbo não respondeu. */
+    suspend fun loginIntent(): Intent? {
+        _state.update { it.copy(signingIn = true, message = null) }
+        return runCatching { account.loginIntent() }
+            .onFailure { _state.update { it.copy(signingIn = false, message = "Não deu para abrir a Conta Kobbo. Confira a internet.") } }
+            .getOrNull()
+    }
+
+    fun onLoginResult(data: Intent?) {
+        viewModelScope.launch {
+            runCatching { account.finishLogin(data) }
+                .onSuccess { u ->
+                    _state.update { it.copy(user = u, signingIn = false) }
+                    syncHistory()
+                }
+                .onFailure {
+                    val cancelled = data == null
+                    _state.update { s ->
+                        s.copy(signingIn = false, message = if (cancelled) null else "Não deu para entrar. Tente de novo.")
+                    }
+                }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            account.signOut()
+            _state.update { it.copy(user = null, recents = recentsStore.load()) }
+        }
+    }
+
+    fun messageShown() = _state.update { it.copy(message = null) }
+
+    /**
+     * Com conta: leva as buscas deste aparelho para a conta (uma vez) e mostra o histórico de lá.
+     * Sem rede, fica a lista que já está na tela.
+     */
+    private fun syncHistory() {
+        viewModelScope.launch {
+            val token = account.freshToken() ?: return@launch signedOutIfNeeded()
+            runCatching {
+                val local = recentsStore.load()
+                if (local.isNotEmpty()) {
+                    KobboApi.historyMerge(token, local).also { recentsStore.clear() }
+                } else {
+                    KobboApi.history(token)
+                }
+            }.onSuccess { list -> _state.update { it.copy(recents = list) } }
+        }
+    }
+
+    /** A conta pode ter saído (renovação recusada): volta ao histórico do aparelho. */
+    private fun signedOutIfNeeded() {
+        if (!account.signedIn && _state.value.user != null) {
+            _state.update { it.copy(user = null, recents = recentsStore.load()) }
+        }
+    }
+
+    /** Executa no histórico da conta; devolve false se não há conta (aí vale o do aparelho). */
+    private fun withAccount(op: suspend (String) -> List<Recent>): Boolean {
+        if (!account.signedIn) return false
+        viewModelScope.launch {
+            val token = account.freshToken() ?: return@launch signedOutIfNeeded()
+            runCatching { op(token) }.onSuccess { list -> _state.update { it.copy(recents = list) } }
+        }
+        return true
     }
 
     fun setName(name: String) {
@@ -129,7 +218,9 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = viewModelScope.launch {
             runCatching { KobboApi.search(q, 1, ask, entity, period) }
                 .onSuccess { r ->
-                    if (r.hits.isNotEmpty()) _state.update { it.copy(recents = recentsStore.add(q)) }
+                    if (r.hits.isNotEmpty() && !withAccount { KobboApi.historyAdd(it, q) }) {
+                        _state.update { it.copy(recents = recentsStore.add(q)) }
+                    }
                     updateResults { it.copy(first = r, hits = r.hits, page = r.page, pages = r.pages, loading = false) }
                     if (r.answer.enabled && r.hits.isNotEmpty() && r.answer.auto) startAnswer()
                     r.entity?.let { loadSummary(it.id) }
@@ -220,15 +311,26 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         searchJob?.cancel()
         answerJob?.cancel()
         summaryJob?.cancel()
-        _state.update { it.copy(results = null, suggestions = emptyList(), recents = recentsStore.load()) }
+        if (account.signedIn) {
+            _state.update { it.copy(results = null, suggestions = emptyList()) }
+            syncHistory()
+        } else {
+            _state.update { it.copy(results = null, suggestions = emptyList(), recents = recentsStore.load()) }
+        }
         if (_state.value.home == null) loadHome()
     }
 
-    fun removeRecent(q: String) = _state.update { it.copy(recents = recentsStore.remove(q)) }
+    fun removeRecent(q: String) {
+        // some da tela na hora; a conta confirma em seguida
+        _state.update { s -> s.copy(recents = s.recents.filterNot { Recents.same(it.q, q) }) }
+        if (!withAccount { KobboApi.historyDelete(it, q) }) {
+            _state.update { it.copy(recents = recentsStore.remove(q)) }
+        }
+    }
 
     fun clearRecents() {
-        recentsStore.clear()
         _state.update { it.copy(recents = emptyList()) }
+        if (!withAccount { KobboApi.historyDelete(it, null) }) recentsStore.clear()
     }
 
     private fun updateResults(f: (ResultsState) -> ResultsState) =

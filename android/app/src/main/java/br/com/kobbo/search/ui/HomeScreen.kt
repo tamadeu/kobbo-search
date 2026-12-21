@@ -91,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.text.KeyboardOptions
 import br.com.kobbo.search.R
+import br.com.kobbo.search.data.AccountUser
 import br.com.kobbo.search.data.Profile
 import br.com.kobbo.search.data.Recent
 import br.com.kobbo.search.data.Theme
@@ -168,7 +169,7 @@ private fun SoftCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = nul
 // ---------------- cabeçalho ----------------
 
 @Composable
-fun HomeHeader(name: String, onAvatar: () -> Unit) {
+fun HomeHeader(name: String, signedIn: Boolean, onAvatar: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         BrandMark(34.dp)
         Spacer(Modifier.width(10.dp))
@@ -178,7 +179,7 @@ fun HomeHeader(name: String, onAvatar: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
-        Avatar(name, onAvatar)
+        Avatar(name, signedIn, onAvatar)
     }
 }
 
@@ -194,22 +195,25 @@ fun BrandMark(size: androidx.compose.ui.unit.Dp) {
 }
 
 @Composable
-private fun Avatar(name: String, onClick: () -> Unit) {
+private fun Avatar(name: String, signedIn: Boolean, onClick: () -> Unit) {
     val initials = Profile.initials(name)
+    // com a Conta Kobbo o avatar fica cheio (cor da marca); sem conta, contornado
+    val bg = if (signedIn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer
+    val fg = if (signedIn) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer
     Box(
         Modifier
             .size(38.dp)
             .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
             .padding(3.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primaryContainer)
-            .clickable(onClick = onClick),
+            .background(bg)
+            .clickable(onClickLabel = "Sua conta", onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (initials.isEmpty()) {
-            Icon(Icons.Default.Person, "Definir seu nome", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+            Icon(Icons.Default.Person, "Sua conta", Modifier.size(18.dp), tint = fg)
         } else {
-            Text(initials, style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp), color = MaterialTheme.colorScheme.onPrimaryContainer)
+            Text(initials, style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp), color = fg)
         }
     }
 }
@@ -558,6 +562,8 @@ private fun ThemeCard(t: Theme, modifier: Modifier, onClick: () -> Unit) {
 @Composable
 fun HistoryContent(
     recents: List<Recent>,
+    signedIn: Boolean,
+    onSignIn: () -> Unit,
     onSearch: (String) -> Unit,
     onRemove: (String) -> Unit,
     onClear: () -> Unit,
@@ -567,9 +573,10 @@ fun HistoryContent(
             Text("Histórico", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
             if (recents.isNotEmpty()) TextButton(onClick = onClear) { Text("Limpar tudo") }
         }
+        val where = if (signedIn) "Elas ficam na sua Conta Kobbo, em todos os aparelhos." else "Elas ficam só neste aparelho."
         if (recents.isEmpty()) {
             Text(
-                "Suas buscas aparecem aqui. Elas ficam só neste aparelho.",
+                "Suas buscas aparecem aqui. $where",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp),
@@ -579,11 +586,16 @@ fun HistoryContent(
                 Column { recents.forEach { r -> RecentRow(r, { onSearch(r.q) }, { onRemove(r.q) }) } }
             }
             Text(
-                "Suas buscas ficam só neste aparelho.",
+                if (signedIn) "Suas buscas ficam na sua Conta Kobbo." else "Suas buscas ficam só neste aparelho.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp, start = 8.dp),
             )
+        }
+        if (!signedIn) {
+            TextButton(onClick = onSignIn, modifier = Modifier.padding(top = 4.dp)) {
+                Text("Entrar para ver em todos os aparelhos")
+            }
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -605,6 +617,62 @@ private fun RecentRow(r: Recent, onClick: () -> Unit, onRemove: () -> Unit) {
             Icon(Icons.Default.Close, "Remover ${r.q} do histórico", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
+}
+
+// ---------------- conta ----------------
+
+@Composable
+fun AccountDialog(
+    user: AccountUser?,
+    signingIn: Boolean,
+    onSignIn: () -> Unit,
+    onSignOut: () -> Unit,
+    onManage: () -> Unit,
+    onEditName: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { BrandMark(40.dp) },
+        title = { Text(if (user != null) user.name.ifBlank { "Conta Kobbo" } else "Entre com a Conta Kobbo") },
+        text = {
+            Column {
+                if (user != null) {
+                    if (user.email.isNotBlank()) {
+                        Text(user.email, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Text(
+                        "Suas buscas ficam salvas na sua conta e aparecem no site e em outros aparelhos.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = onManage, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
+                        Text("Gerenciar a Conta Kobbo")
+                    }
+                } else {
+                    Text(
+                        "Com a conta, seu histórico de buscas acompanha você no celular e no computador. Sem ela, tudo fica só neste aparelho.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = onEditName, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
+                        Text("Só mudar o nome da saudação")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (user != null) {
+                TextButton(onClick = onSignOut) { Text("Sair") }
+            } else {
+                androidx.compose.material3.Button(onClick = onSignIn, enabled = !signingIn) {
+                    Text(if (signingIn) "Abrindo…" else "Entrar")
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Fechar") } },
+    )
 }
 
 // ---------------- nome ----------------

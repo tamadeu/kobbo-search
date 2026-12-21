@@ -117,6 +117,28 @@ button{font:inherit;color:inherit}
 .empty{padding:18px;margin:0}
 .pager{display:flex;align-items:center;justify-content:center;gap:16px;padding:16px 0 8px}
 a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* conta (Conta Kobbo) */
+.topbar-end{display:flex;align-items:center;gap:8px}
+.acct{position:relative}
+.acct summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;border-radius:22px}
+.acct summary::-webkit-details-marker{display:none}
+.acct summary:focus-visible,.acct-login:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.avatar{width:40px;height:40px;flex:none;border-radius:20px;background:var(--accent);color:var(--on-accent);display:inline-flex;align-items:center;justify-content:center;font-weight:600;font-size:15px}
+.acct-menu{position:absolute;right:0;top:calc(100% + 8px);z-index:40;width:min(300px,calc(100vw - 32px));background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:8px;display:flex;flex-direction:column}
+.acct-head{display:flex;flex-direction:column;padding:10px 12px 6px;min-width:0}
+.acct-head strong{font-size:15px}.acct-head span{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+.acct-note{margin:0 12px 6px;font-size:12px;color:var(--muted)}
+.acct-menu a,.acct-menu button{display:block;width:100%;text-align:left;padding:11px 12px;border-radius:10px;border:0;background:none;color:var(--fg);font:inherit;font-size:14px;cursor:pointer}
+.acct-menu a:hover,.acct-menu button:hover{background:var(--chip)}
+.acct-menu form{margin:0;border-top:1px solid var(--line);margin-top:4px;padding-top:4px}
+.acct-login{display:inline-flex;align-items:center;gap:6px;height:44px;padding:0 16px;border-radius:22px;border:1px solid var(--line);background:var(--card);font-size:14px;font-weight:600}
+.acct-text{display:flex;flex-direction:column;min-width:0;line-height:1.25}
+.acct-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-mail{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.auth-msg{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:24px}
+.auth-msg .card{padding:24px;max-width:420px}
+.auth-msg h1{margin:0 0 8px;font-size:20px}.auth-msg p{margin:0;color:var(--muted)}
+.auth-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
 @media (min-width:760px){
   .wrap{padding:0 24px 64px}
   .dock{position:sticky;top:0;bottom:auto;border:0;padding:12px 0;margin:0 -8px}
@@ -148,6 +170,11 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   #side-recent-list a.on{background:var(--card);color:var(--fg)}
   #side-recent-list a.on::before{content:"";width:6px;height:6px;border-radius:3px;background:var(--accent);flex:none}
   .side-empty{padding:0 14px;margin:0}.side-empty[hidden]{display:none}
+  .side-account{margin-top:auto;padding-top:8px;border-top:1px solid var(--line)}
+  .side-account .acct summary{padding:8px;border-radius:12px}.side-account .acct summary:hover{background:var(--sel)}
+  .side-account .acct-menu{left:0;right:0;width:auto;top:auto;bottom:calc(100% + 8px)}
+  .side-account .avatar{width:34px;height:34px;font-size:13px}
+  .side-account .acct-login{width:100%;justify-content:center}
   .wrap{max-width:none;margin:0;padding:28px 40px 48px;min-width:0}
   .topbar{display:none}
   .modes{display:none}

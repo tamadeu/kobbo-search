@@ -9,11 +9,14 @@ search.kobbo.com.br.
 - **Widget** de barra de busca e **atalhos** ao segurar o ícone (Buscar, Perguntar, Voz).
 - **Busca pelo sistema**: aparece em "Compartilhar" e no menu ao selecionar texto.
 - Resultados abrem no navegador do usuário (**Custom Tabs**).
-- Buscas recentes ficam só no aparelho (aba **Histórico**).
+- **Conta Kobbo** (toque no avatar): com a conta, o histórico fica sincronizado com o site e
+  outros aparelhos; sem ela, as buscas recentes ficam só no aparelho (aba **Histórico**).
+  Login pelo AppAuth (Custom Tab + PKCE, app público `kobbo-search-android`, volta por
+  `br.com.kobbo.search:/oauth2redirect`). `KOBBO_ISSUER` muda o provedor no build.
 
 ### Tela inicial
 
-- Saudação com o nome da pessoa (perguntado uma vez; tocar no avatar muda). Fica no aparelho.
+- Saudação com o nome da Conta Kobbo, ou, sem conta, com o nome perguntado uma vez (fica no aparelho).
 - **Atalhos**: Modo IA (resumo com IA), Notícias (só páginas da última semana), Governo
   (`site:gov.br`) e Wikipédia.
 - **Clima** pelo Open-Meteo (dados abertos, sem chave) com a localização aproximada, pedida

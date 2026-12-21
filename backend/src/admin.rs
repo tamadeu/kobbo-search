@@ -1,7 +1,8 @@
 //! Área admin: app React (shadcn/ui) em /admin + APIs JSON em /admin/api/*.
 //!
 //! O app é compilado de `admin-ui/` (Vite) e embutido no binário (rust-embed).
-//! Protegido por ADMIN_PASSWORD (sem a variável, a área fica desligada).
+//! Login pela Conta Kobbo (ver accounts.rs): entra quem é admin da Conta Kobbo e passou
+//! pela verificação em duas etapas. Sem KOBBO_CLIENT_SECRET e PUBLIC_URL a área fica desligada.
 //! Sessão em memória num cookie HttpOnly + SameSite=Strict; reiniciar o processo desloga.
 //! As ações que mexem no crawler só existem quando a API roda dentro do `crawl`
 //! (HTTP_ADDR); no comando `serve` sobram o índice e a busca de depuração.
@@ -19,84 +20,113 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+use crate::accounts::{Accounts, Identity, PendingLogin, random_token};
 use crate::crawler::Crawler;
 use crate::server::AppState;
 
 const COOKIE: &str = "kobbo_admin";
-const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Liga o callback ao navegador que começou o login (Lax: volta de outro site).
+const LOGIN_COOKIE: &str = "kobbo_admin_login";
+/// Curta de propósito: quem perde o papel de admin na Conta Kobbo sai em até 12 h.
+const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const LOGIN_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING: usize = 1000;
+const DISABLED: &str = "admin desligado: defina KOBBO_CLIENT_SECRET e PUBLIC_URL";
 
 #[derive(RustEmbed)]
 #[folder = "admin-ui/dist/"]
 struct Assets;
 
+#[derive(Clone)]
+struct AdminSession {
+    at: Instant,
+    sub: String,
+    name: String,
+    email: String,
+}
+
 pub struct AdminAuth {
-    password: Option<String>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    accounts: Arc<Accounts>,
+    sessions: Mutex<HashMap<String, AdminSession>>,
+    pending: Mutex<HashMap<String, (PendingLogin, Instant)>>,
 }
 
 impl AdminAuth {
-    pub fn from_env() -> Self {
-        let password = std::env::var("ADMIN_PASSWORD")
-            .ok()
-            .filter(|p| !p.is_empty());
-        if password.is_none() {
-            warn!("ADMIN_PASSWORD não definido: área /admin desligada");
-        } else if password.as_ref().is_some_and(|p| p.len() < 12) {
-            warn!("ADMIN_PASSWORD tem menos de 12 caracteres; use uma senha mais forte");
+    pub fn new(accounts: Arc<Accounts>) -> Self {
+        if !accounts.admin_ready() {
+            warn!("{DISABLED}");
         }
         Self {
-            password,
+            accounts,
             sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn enabled(&self) -> bool {
-        self.password.is_some()
+        self.accounts.admin_ready()
     }
 
-    fn check_password(&self, given: &str) -> bool {
-        let Some(p) = &self.password else {
-            return false;
-        };
-        // comparação em tempo constante
-        let (a, b) = (p.as_bytes(), given.as_bytes());
-        let mut diff = a.len() ^ b.len();
-        for i in 0..a.len().max(b.len()) {
-            diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
-        }
-        diff == 0
-    }
-
-    fn new_session(&self) -> String {
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+    fn new_session(&self, who: &Identity) -> String {
+        let token = random_token();
         let mut s = self.sessions.lock().unwrap();
-        s.retain(|_, at| at.elapsed() < SESSION_TTL);
-        s.insert(token.clone(), Instant::now());
+        s.retain(|_, v| v.at.elapsed() < SESSION_TTL);
+        s.insert(
+            token.clone(),
+            AdminSession {
+                at: Instant::now(),
+                sub: who.sub.clone(),
+                name: who.name.clone().unwrap_or_default(),
+                email: who.email.clone().unwrap_or_default(),
+            },
+        );
         token
     }
 
-    fn valid(&self, headers: &HeaderMap) -> bool {
+    fn session(&self, headers: &HeaderMap) -> Option<AdminSession> {
         if !self.enabled() {
-            return false;
+            return None;
         }
-        let Some(token) = cookie(headers, COOKIE) else {
-            return false;
-        };
+        let token = cookie(headers, COOKIE)?;
         self.sessions
             .lock()
             .unwrap()
             .get(&token)
-            .is_some_and(|at| at.elapsed() < SESSION_TTL)
+            .filter(|v| v.at.elapsed() < SESSION_TTL)
+            .cloned()
+    }
+
+    fn valid(&self, headers: &HeaderMap) -> bool {
+        self.session(headers).is_some()
     }
 
     fn end(&self, headers: &HeaderMap) {
-        if let Some(t) = cookie(headers, COOKIE) {
-            self.sessions.lock().unwrap().remove(&t);
+        if let Some(t) = cookie(headers, COOKIE)
+            && let Some(s) = self.sessions.lock().unwrap().remove(&t)
+        {
+            info!(sub = %s.sub, "logout admin");
         }
+    }
+
+    fn remember(&self, p: PendingLogin) -> String {
+        let state = p.state.clone();
+        let mut m = self.pending.lock().unwrap();
+        m.retain(|_, (_, at)| at.elapsed() < LOGIN_TTL);
+        if m.len() >= MAX_PENDING {
+            // muitas tentativas abertas: descarta as mais antigas
+            let mut by_age: Vec<_> = m.iter().map(|(k, (_, at))| (*at, k.clone())).collect();
+            by_age.sort();
+            for (_, k) in by_age.into_iter().take(MAX_PENDING / 4) {
+                m.remove(&k);
+            }
+        }
+        m.insert(state.clone(), (p, Instant::now()));
+        state
+    }
+
+    fn take(&self, state: &str) -> Option<PendingLogin> {
+        let (p, at) = self.pending.lock().unwrap().remove(state)?;
+        (at.elapsed() < LOGIN_TTL).then_some(p)
     }
 }
 
@@ -122,7 +152,8 @@ fn is_https(headers: &HeaderMap) -> bool {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/admin/api/me", get(me))
-        .route("/admin/api/login", post(login))
+        .route("/admin/auth/login", get(auth_login))
+        .route("/admin/auth/callback", get(auth_callback))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/stats", get(stats))
         .route("/admin/api/config", get(config))
@@ -159,10 +190,7 @@ fn no_store(v: serde_json::Value) -> Response {
 macro_rules! require {
     ($st:expr, $h:expr) => {
         if !$st.admin.enabled() {
-            return err(
-                StatusCode::NOT_FOUND,
-                "admin desligado: defina ADMIN_PASSWORD",
-            );
+            return err(StatusCode::NOT_FOUND, DISABLED);
         }
         if !$st.admin.valid(&$h) {
             return err(StatusCode::UNAUTHORIZED, "sessão expirada");
@@ -207,11 +235,7 @@ fn asset(path: &str) -> Option<Response> {
 
 async fn spa_index(State(st): State<AppState>) -> Response {
     if !st.admin.enabled() {
-        return (
-            StatusCode::NOT_FOUND,
-            "admin desligado: defina ADMIN_PASSWORD",
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, DISABLED).into_response();
     }
     asset("index.html")
         .unwrap_or_else(|| (StatusCode::NOT_FOUND, "admin não compilado").into_response())
@@ -232,13 +256,14 @@ async fn spa_file(State(st): State<AppState>, Path(path): Path<String>) -> Respo
 
 async fn me(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !st.admin.enabled() {
-        return err(
-            StatusCode::NOT_FOUND,
-            "admin desligado: defina ADMIN_PASSWORD",
-        );
+        return err(StatusCode::NOT_FOUND, DISABLED);
     }
+    let session = st.admin.session(&headers);
     no_store(json!({
-        "authenticated": st.admin.valid(&headers),
+        "authenticated": session.is_some(),
+        "user": session.map(|s| json!({ "name": s.name, "email": s.email })),
+        "login_url": "/admin/auth/login",
+        "account_url": st.admin.accounts.cfg.issuer,
         "mode": if st.crawler.is_some() { "crawl" } else { "serve" },
         "version": env!("CARGO_PKG_VERSION"),
         "semantic": st.search.semantic_ready(),
@@ -247,39 +272,193 @@ async fn me(State(st): State<AppState>, headers: HeaderMap) -> Response {
     }))
 }
 
-#[derive(Deserialize)]
-struct LoginBody {
-    password: String,
+fn secure_attr(headers: &HeaderMap) -> &'static str {
+    if is_https(headers) { "; Secure" } else { "" }
 }
 
-async fn login(
+/// Começa o login: guarda state/nonce/PKCE e manda para a Conta Kobbo.
+async fn auth_login(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.admin.enabled() {
+        return (StatusCode::NOT_FOUND, DISABLED).into_response();
+    }
+    let pending = match st.admin.accounts.start_login().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("login admin: Conta Kobbo indisponível: {e:#}");
+            return auth_page(
+                StatusCode::BAD_GATEWAY,
+                "Conta Kobbo indisponível",
+                "Não deu para falar com a Conta Kobbo agora. Tente de novo em instantes.",
+                None,
+            );
+        }
+    };
+    let url = pending.url.clone();
+    let state = st.admin.remember(pending);
+    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, url)]).into_response();
+    set_cookie(
+        &mut resp,
+        format!(
+            "{LOGIN_COOKIE}={state}; Path=/admin/auth; HttpOnly; SameSite=Lax; Max-Age={}{}",
+            LOGIN_TTL.as_secs(),
+            secure_attr(&headers)
+        ),
+    );
+    resp
+}
+
+#[derive(Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    iss: Option<String>,
+}
+
+async fn auth_callback(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(b): Json<LoginBody>,
+    Query(p): Query<CallbackParams>,
 ) -> Response {
     if !st.admin.enabled() {
-        return err(
-            StatusCode::NOT_FOUND,
-            "admin desligado: defina ADMIN_PASSWORD",
+        return (StatusCode::NOT_FOUND, DISABLED).into_response();
+    }
+    let clear_login = format!(
+        "{LOGIN_COOKIE}=; Path=/admin/auth; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        secure_attr(&headers)
+    );
+    let fail = |status, title: &str, msg: &str, account: Option<&str>| {
+        let mut r = auth_page(status, title, msg, account);
+        set_cookie(&mut r, clear_login.clone());
+        r
+    };
+
+    // o state precisa ser o deste navegador (cookie) e estar entre os logins abertos
+    let browser_state = cookie(&headers, LOGIN_COOKIE);
+    let pending = match (&p.state, &browser_state) {
+        (Some(s), Some(b)) if s == b => st.admin.take(s),
+        _ => None,
+    };
+    let Some(pending) = pending else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Login expirou",
+            "Esse link de login não vale mais. Comece de novo.",
+            None,
+        );
+    };
+    if let Some(e) = &p.error {
+        info!(erro = e, "login admin cancelado na Conta Kobbo");
+        return fail(
+            StatusCode::FORBIDDEN,
+            "Login não concluído",
+            "A Conta Kobbo não confirmou o login.",
+            None,
         );
     }
-    if !st.admin.check_password(&b.password) {
-        tokio::time::sleep(Duration::from_millis(800)).await; // freia força bruta
-        warn!("login admin falhou");
-        return err(StatusCode::UNAUTHORIZED, "Senha incorreta");
+    let Some(code) = p.code.as_deref() else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Login inválido",
+            "Resposta sem código.",
+            None,
+        );
+    };
+    let who = match st
+        .admin
+        .accounts
+        .finish_login(code, p.iss.as_deref(), &pending)
+        .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            warn!("login admin falhou: {e:#}");
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                "Login não concluído",
+                "Não deu para confirmar o login com a Conta Kobbo. Tente de novo.",
+                None,
+            );
+        }
+    };
+    let account = st.admin.accounts.cfg.issuer.clone();
+    if !who.is_admin() {
+        warn!(sub = %who.sub, "login admin negado: conta sem papel admin");
+        return fail(
+            StatusCode::FORBIDDEN,
+            "Sem acesso",
+            "Sua Conta Kobbo não é administradora. Peça acesso a quem cuida das contas.",
+            Some(&account),
+        );
     }
-    let token = st.admin.new_session();
-    let secure = if is_https(&headers) { "; Secure" } else { "" };
-    info!("login admin");
-    (
-        [(
-            header::SET_COOKIE,
+    if !who.has_mfa() {
+        warn!(sub = %who.sub, "login admin negado: sem verificação em duas etapas");
+        return fail(
+            StatusCode::FORBIDDEN,
+            "Ative a verificação em duas etapas",
+            "O admin exige verificação em duas etapas. Ative na Conta Kobbo (app autenticador ou chave de acesso) e entre de novo.",
+            Some(&format!("{account}/security")),
+        );
+    }
+    let token = st.admin.new_session(&who);
+    info!(sub = %who.sub, "login admin");
+    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/admin/")]).into_response();
+    set_cookie(&mut resp, clear_login);
+    set_cookie(
+        &mut resp,
+        format!(
+            "{COOKIE}={token}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={}{}",
+            SESSION_TTL.as_secs(),
+            secure_attr(&headers)
+        ),
+    );
+    resp
+}
+
+fn set_cookie(resp: &mut Response, value: String) {
+    if let Ok(v) = HeaderValue::from_str(&value) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+/// Página simples para os erros do login (o app React ainda não carregou nesse ponto).
+fn auth_page(status: StatusCode, title: &str, msg: &str, account: Option<&str>) -> Response {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let account_link = account
+        .map(|u| {
             format!(
-                "{COOKIE}={token}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
-                SESSION_TTL.as_secs()
-            ),
-        )],
-        Json(json!({ "ok": true })),
+                r#"<a class="btn" href="{}">Abrir a Conta Kobbo</a>"#,
+                esc(u)
+            )
+        })
+        .unwrap_or_default();
+    let html = format!(
+        r#"<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>{t} · Kobbo Search Admin</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f6f6f4;color:#1a1a1a;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem}}
+main{{background:#fff;border:1px solid #e5e5e0;border-radius:16px;padding:2rem;max-width:420px}}
+h1{{font-size:1.25rem;margin:0 0 .5rem}}p{{color:#555;line-height:1.5}}
+.row{{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1.25rem}}
+a{{color:inherit}}.btn{{border:1px solid #d0d0c8;border-radius:10px;padding:.55rem .9rem;text-decoration:none;font-weight:500}}
+.btn.primary{{background:#1a1a1a;color:#fff;border-color:#1a1a1a}}
+@media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}main{{background:#1b1b1b;border-color:#2b2b2b}}p{{color:#aaa}}.btn{{border-color:#3a3a3a}}.btn.primary{{background:#eee;color:#111}}}}</style>
+<main><h1>{t}</h1><p>{m}</p><div class="row"><a class="btn primary" href="/admin/auth/login">Entrar de novo</a>{account_link}</div></main></html>"#,
+        t = esc(title),
+        m = esc(msg),
+    );
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
     )
         .into_response()
 }
@@ -289,7 +468,10 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
     (
         [(
             header::SET_COOKIE,
-            format!("{COOKIE}=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0"),
+            format!(
+                "{COOKIE}=; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=0{}",
+                secure_attr(&headers)
+            ),
         )],
         Json(json!({ "ok": true })),
     )
@@ -1159,37 +1341,66 @@ async fn searches(
 mod tests {
     use super::*;
 
-    #[test]
-    fn password_compare() {
-        let a = AdminAuth {
-            password: Some("segredo-forte-123".into()),
-            sessions: Mutex::new(HashMap::new()),
-        };
-        assert!(a.check_password("segredo-forte-123"));
-        assert!(!a.check_password("segredo-forte-12"));
-        assert!(!a.check_password(""));
-        let off = AdminAuth {
-            password: None,
-            sessions: Mutex::new(HashMap::new()),
-        };
-        assert!(!off.check_password(""));
+    fn auth() -> AdminAuth {
+        AdminAuth::new(Arc::new(Accounts::new(crate::accounts::AccountsConfig {
+            issuer: "https://accounts.kobbo.com.br".into(),
+            client_id: "kobbo-search".into(),
+            client_secret: Some("segredo".into()),
+            public_url: Some("https://search.kobbo.com.br".into()),
+            audiences: vec!["kobbo-search".into()],
+        })))
+    }
+
+    fn identity() -> Identity {
+        Identity {
+            sub: "u1".into(),
+            name: Some("Talles".into()),
+            email: Some("talles@kobbo.com.br".into()),
+            roles: vec!["admin".into()],
+            amr: vec!["pwd".into(), "otp".into()],
+        }
     }
 
     #[test]
     fn session_cookie_roundtrip() {
-        let a = AdminAuth {
-            password: Some("x".repeat(12)),
-            sessions: Mutex::new(HashMap::new()),
-        };
-        let t = a.new_session();
+        let a = auth();
+        assert!(a.enabled());
+        let t = a.new_session(&identity());
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
             format!("outro=1; {COOKIE}={t}").parse().unwrap(),
         );
         assert!(a.valid(&h));
+        assert_eq!(a.session(&h).unwrap().name, "Talles");
         a.end(&h);
         assert!(!a.valid(&h));
+    }
+
+    #[test]
+    fn disabled_without_secret() {
+        let a = AdminAuth::new(Arc::new(Accounts::new(crate::accounts::AccountsConfig {
+            issuer: "https://accounts.kobbo.com.br".into(),
+            client_id: "kobbo-search".into(),
+            client_secret: None,
+            public_url: Some("https://search.kobbo.com.br".into()),
+            audiences: vec![],
+        })));
+        assert!(!a.enabled());
+    }
+
+    #[test]
+    fn pending_login_is_single_use() {
+        let a = auth();
+        let st = a.remember(PendingLogin {
+            state: "s1".into(),
+            nonce: "n".into(),
+            verifier: "v".into(),
+            url: String::new(),
+        });
+        assert!(a.take("outro").is_none());
+        assert!(a.take(&st).is_some());
+        assert!(a.take(&st).is_none(), "não pode ser usado duas vezes");
     }
 
     #[test]

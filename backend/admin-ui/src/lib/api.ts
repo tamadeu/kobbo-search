@@ -29,6 +29,10 @@ export const api = {
 
 export type Me = {
   authenticated: boolean
+  /** quem entrou pela Conta Kobbo */
+  user?: { name: string; email: string } | null
+  login_url?: string
+  account_url?: string
   mode: "crawl" | "serve"
   version: string
   semantic: boolean

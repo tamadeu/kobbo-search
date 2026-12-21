@@ -1,6 +1,7 @@
 import type { Handle } from '@sveltejs/kit/hooks';
 import { BACKEND_URL, PROXY_BACKEND } from '$app/env/private';
 import { visitorIp } from '#lib/server/backend';
+import { readSession } from '#lib/server/auth';
 
 /** Cabeçalhos que não podem ser repassados como vieram (fetch já descomprime o corpo). */
 const HOP = ['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length', 'host'];
@@ -12,6 +13,7 @@ const HOP = ['connection', 'keep-alive', 'transfer-encoding', 'content-encoding'
  */
 export const handle: Handle = async ({ event, resolve }) => {
 	const path = event.url.pathname;
+	event.locals.session = readSession(event.cookies);
 	const forBackend = path === '/api' || path.startsWith('/api/') || path === '/admin' || path.startsWith('/admin/');
 	if (!PROXY_BACKEND || !forBackend) return resolve(event);
 

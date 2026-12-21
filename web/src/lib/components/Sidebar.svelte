@@ -1,17 +1,37 @@
 <script lang="ts">
 	import Logo from './Logo.svelte';
-		import { loadRecent, RECENT_EVENT, sameQuery, type Recent } from '#lib/recent';
+	import Account from './Account.svelte';
+	import { loadRecent, RECENT_EVENT, sameQuery, type Recent } from '#lib/recent';
 	import { searchHref } from '#lib/format';
 
-	let { q, ask, askEnabled }: { q: string; ask: boolean; askEnabled: boolean } = $props();
-	let recent = $state<Recent[]>([]);
-	// lê do aparelho e acompanha as buscas novas
+	type User = { name: string; email: string } | null;
+	let {
+		q,
+		ask,
+		askEnabled,
+		history = null,
+		user = null,
+		authEnabled = false,
+		accountUrl = ''
+	}: {
+		q: string;
+		ask: boolean;
+		askEnabled: boolean;
+		/** histórico da conta; null = sem conta (usa o do aparelho) */
+		history?: Recent[] | null;
+		user?: User;
+		authEnabled?: boolean;
+		accountUrl?: string;
+	} = $props();
+	let local = $state<Recent[]>([]);
+	// sem conta: lê do aparelho e acompanha as buscas novas
 	$effect(() => {
-		const read = () => (recent = loadRecent());
+		const read = () => (local = loadRecent());
 		read();
 		window.addEventListener(RECENT_EVENT, read);
 		return () => window.removeEventListener(RECENT_EVENT, read);
 	});
+	const recent = $derived((history ?? local).slice(0, 12));
 	const buscar = $derived(q ? searchHref(q) : '/');
 	const perguntar = $derived(q ? searchHref(q, { ia: 1 }) : '/?ia=1');
 </script>
@@ -36,7 +56,14 @@
 			{/each}
 		</div>
 		<p class="hint side-empty" hidden={recent.length > 0}>
-			Suas buscas aparecem aqui e ficam só neste aparelho.
+			{#if history}
+				Suas buscas aparecem aqui e ficam na sua Conta Kobbo.
+			{:else}
+				Suas buscas aparecem aqui e ficam só neste aparelho.
+			{/if}
 		</p>
+	</div>
+	<div class="side-account">
+		<Account {user} {authEnabled} {accountUrl} variant="row" />
 	</div>
 </aside>

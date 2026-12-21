@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
@@ -89,6 +90,38 @@ object KobboApi {
             if (r.code != 200) null else runCatching { json.decodeFromString<EntitySummary>(r.body!!.string()) }.getOrNull()
         }
     }
+
+    // ---------------- histórico da Conta Kobbo (/api/me/history) ----------------
+
+    @kotlinx.serialization.Serializable
+    private data class HistoryResponse(val items: List<Recent> = emptyList())
+
+    private suspend fun account(token: String, req: Request.Builder): List<Recent> = withContext(Dispatchers.IO) {
+        http.newCall(req.header("Authorization", "Bearer $token").build()).execute().use { r ->
+            if (!r.isSuccessful) throw ApiException(r.code, "HTTP ${r.code}")
+            json.decodeFromString<HistoryResponse>(r.body?.string().orEmpty()).items
+        }
+    }
+
+    private val jsonType = "application/json".toMediaType()
+
+    suspend fun history(token: String): List<Recent> =
+        account(token, Request.Builder().url(url("api/me/history")))
+
+    suspend fun historyAdd(token: String, q: String): List<Recent> {
+        val body = buildJsonObject { put("q", q) }.toString().toRequestBody(jsonType)
+        return account(token, Request.Builder().url(url("api/me/history")).post(body))
+    }
+
+    /** Leva as buscas deste aparelho para a conta. */
+    suspend fun historyMerge(token: String, items: List<Recent>): List<Recent> {
+        val body = buildJsonObject { put("items", json.encodeToJsonElement(items)) }.toString().toRequestBody(jsonType)
+        return account(token, Request.Builder().url(url("api/me/history")).post(body))
+    }
+
+    /** Remove uma busca; sem `q`, apaga o histórico todo. */
+    suspend fun historyDelete(token: String, q: String?): List<Recent> =
+        account(token, Request.Builder().url(url("api/me/history", "q" to q)).delete())
 
     fun entityImageUrl(id: String): String = url("api/entity/image/$id").toString()
 

@@ -1,15 +1,6 @@
 import { Suspense, useState } from "react"
 import { NavLink, Outlet, useLocation } from "react-router"
-import {
-  Activity,
-  ChevronsUpDown,
-  ExternalLink,
-  Globe,
-  LayoutDashboard,
-  LogOut,
-  PanelLeft,
-  Search,
-  SearchCode, ClipboardCheck, ArrowRightLeft } from "lucide-react"
+import { Activity, ChevronsUpDown, ExternalLink, Globe, LayoutDashboard, LogOut, PanelLeft, Search, SearchCode, ClipboardCheck, ArrowRightLeft, UserRound } from "lucide-react"
 import { useQueryClient } from "@tanstack/react-query"
 import { api, type Me } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -63,6 +54,13 @@ function Logo() {
   return (
     <img src="/static/brand/favicon.svg" alt="" className="aspect-square size-8 rounded-lg" />
   )
+}
+
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return "AD"
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
 }
 
 function SidebarBody({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
@@ -126,11 +124,13 @@ function SidebarBody({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button className="hover:bg-sidebar-accent flex w-full items-center gap-2 rounded-md p-2 text-left text-sm outline-none">
-              <div className="bg-muted flex size-8 items-center justify-center rounded-lg text-xs font-semibold">AD</div>
+              <div className="bg-muted flex size-8 items-center justify-center rounded-lg text-xs font-semibold">
+                {initials(me.user?.name || me.user?.email || "Admin")}
+              </div>
               <div className="grid flex-1 leading-tight">
-                <span className="truncate font-medium">Administrador</span>
+                <span className="truncate font-medium">{me.user?.name || "Administrador"}</span>
                 <span className="text-muted-foreground truncate text-xs">
-                  {me.mode === "crawl" ? "crawler + busca" : "só busca"}
+                  {me.user?.email || (me.mode === "crawl" ? "crawler + busca" : "só busca")}
                 </span>
               </div>
               <ChevronsUpDown className="text-muted-foreground size-4" />
@@ -138,9 +138,16 @@ function SidebarBody({ me, onNavigate }: { me: Me; onNavigate?: () => void }) {
           </DropdownMenuTrigger>
           <DropdownMenuContent side="top" align="start" className="w-56">
             <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">
-              Sessão expira em 7 dias ou no próximo deploy
+              Entrou pela Conta Kobbo · sessão de 12 h (ou até o próximo deploy)
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
+            {me.account_url && (
+              <DropdownMenuItem asChild>
+                <a href={me.account_url} target="_blank" rel="noopener">
+                  <UserRound /> Conta Kobbo
+                </a>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={logout}>
               <LogOut /> Sair
             </DropdownMenuItem>

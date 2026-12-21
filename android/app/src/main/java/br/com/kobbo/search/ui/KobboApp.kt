@@ -72,6 +72,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.widget.Toast
+import br.com.kobbo.search.data.Account
 import br.com.kobbo.search.data.KobboApi
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -103,6 +105,21 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
     var editingName by remember { mutableStateOf(false) }
     val homeScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
+    var accountOpen by remember { mutableStateOf(false) }
+    // volta do Custom Tab da Conta Kobbo
+    val loginLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        vm.onLoginResult(r.data)
+    }
+    fun signIn() {
+        accountOpen = false
+        scope.launch { vm.loginIntent()?.let { loginLauncher.launch(it) } }
+    }
+    LaunchedEffect(state.message) {
+        state.message?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            vm.messageShown()
+        }
+    }
     // o teclado decide se a barra de baixo aparece (o foco pode ficar no campo depois que o
     // teclado fecha, e a barra sumia)
     val imeVisible = WindowInsets.isImeVisible
@@ -204,7 +221,28 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
         }
     }
 
-    if (state.askName || editingName) {
+    if (accountOpen) {
+        AccountDialog(
+            user = state.user,
+            signingIn = state.signingIn,
+            onSignIn = ::signIn,
+            onSignOut = {
+                accountOpen = false
+                vm.signOut()
+            },
+            onManage = {
+                accountOpen = false
+                openUrl(context, Account.accountUrl, toolbar)
+            },
+            onEditName = {
+                accountOpen = false
+                editingName = true
+            },
+            onDismiss = { accountOpen = false },
+        )
+    }
+
+    if ((state.askName && state.user == null) || editingName) {
         NameDialog(
             initial = state.name,
             onSave = {
@@ -252,8 +290,8 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                     Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(homeScroll).padding(horizontal = 20.dp).imePadding(),
                 ) {
                     if (tab == Tab.Home) {
-                        HomeHeader(state.name) { editingName = true }
-                        Greeting(state.name)
+                        HomeHeader(state.displayName, signedIn = state.user != null) { accountOpen = true }
+                        Greeting(state.displayName)
                         bar(Modifier.fillMaxWidth())
                         HomeContent(
                             state = state,
@@ -277,6 +315,8 @@ fun KobboApp(vm: SearchViewModel, launch: Launch?, onLaunchHandled: () -> Unit) 
                     } else {
                         HistoryContent(
                             recents = state.recents,
+                            signedIn = state.user != null,
+                            onSignIn = ::signIn,
                             onSearch = { submit(it, false, null) },
                             onRemove = vm::removeRecent,
                             onClear = vm::clearRecents,

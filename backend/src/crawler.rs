@@ -1044,6 +1044,7 @@ impl Crawler {
             ents.spawn_background();
             // cópia da base no S3; sem base local, restaura de lá
             ents.set_store(self.s3.clone());
+            let data_dir = self.cfg.storage.data_dir.clone();
             // runtime próprio: o crawler, mesmo no pico, não segura as requisições da busca
             std::thread::Builder::new()
                 .name("http".into())
@@ -1063,7 +1064,8 @@ impl Crawler {
                     rt.block_on(async move {
                         crate::spawn_stall_watch("servidor HTTP");
                         if let Err(e) =
-                            crate::server::serve(&addr, svc2, Some(me), ch, answer, ents).await
+                            crate::server::serve(&addr, data_dir, svc2, Some(me), ch, answer, ents)
+                                .await
                         {
                             error!("servidor HTTP parou: {e:#}");
                         }
@@ -1720,6 +1722,9 @@ impl crate::backup::Snapshot for Crawler {
             sem.vectors.save_copy(&dir.join("vectors"))?;
         }
         self.vocab.save();
+        if let Some(users) = crate::userdata::global() {
+            users.checkpoint(&dir.join(crate::userdata::DIR))?;
+        }
         for f in [
             "vocab.tsv",
             "hostrank.tsv",

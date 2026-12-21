@@ -141,8 +141,8 @@ tira do texto a assinatura do próprio user agent (páginas de erro costumam mos
 
 ## Área admin
 
-Em `/admin`, protegida pela variável `ADMIN_PASSWORD` (sem ela, a área fica desligada).
-Use uma senha longa: o login fica no mesmo domínio público da busca.
+Em `/admin`, com login pela Conta Kobbo (sem `KOBBO_CLIENT_SECRET` e `PUBLIC_URL`, a área fica desligada).
+Só entra quem é admin na Conta Kobbo, com verificação em duas etapas ativa.
 
 É um app React com [shadcn/ui](https://ui.shadcn.com) (Vite + Tailwind v4 + Radix + Recharts)
 em `backend/admin-ui/`, compilado no Docker e **embutido no binário** (rust-embed): continua sendo um
@@ -163,8 +163,46 @@ em `backend/admin-ui/`, compilado no Docker e **embutido no binário** (rust-emb
 Os controles do crawler só existem quando a API roda dentro do `crawl` (`HTTP_ADDR`). No
 comando `serve` ficam o total do índice, Buscas e Depurar.
 
-Sessão em memória (cookie `HttpOnly`, `SameSite=Strict`, `Secure` atrás de HTTPS): um redeploy
-desloga. As páginas têm `noindex`.
+Login pela Conta Kobbo: entra só quem é **admin** na Conta Kobbo e passou pela verificação em
+duas etapas (app autenticador ou chave de acesso). Não existe mais senha própria do admin.
+Sessão em memória de 12 h (cookie `HttpOnly`, `SameSite=Strict`, `Secure` atrás de HTTPS): um
+redeploy desloga, e quem perde o papel de admin sai em até 12 h. As páginas têm `noindex`.
+
+## Conta Kobbo
+
+O site, o app Android e o admin usam a Conta Kobbo (accounts.kobbo.com.br, OpenID Connect).
+
+1. Registre os dois apps na Conta Kobbo (no container dela):
+
+   ```bash
+   kobbo-auth client create --id kobbo-search --name "Kobbo Search" \
+     --redirect-uri https://search.kobbo.com.br/auth/callback \
+     --redirect-uri https://search.kobbo.com.br/admin/auth/callback \
+     --post-logout-uri https://search.kobbo.com.br/
+   kobbo-auth client create --id kobbo-search-android --name "Kobbo Search (Android)" --public \
+     --redirect-uri br.com.kobbo.search:/oauth2redirect
+   ```
+
+   O primeiro é confidencial: guarde o `client_secret` (aparece uma vez só).
+2. **Backend**: `KOBBO_CLIENT_SECRET` e `PUBLIC_URL` (ver `.env.example`).
+3. **Web**: o mesmo `KOBBO_CLIENT_SECRET` e um `SESSION_SECRET` novo (`openssl rand -base64 48`).
+4. **Admins**: `kobbo-auth admin grant voce@kobbo.com.br` na Conta Kobbo, e verificação em duas
+   etapas ativa nessa conta.
+
+O que cada parte faz:
+
+- **Admin** (`/admin/auth/login` → `/admin/auth/callback`): código de autorização com PKCE,
+  escopo `roles`. O backend confere o ID token pelo JWKS (assinatura, emissor, app, nonce) e
+  exige `roles: ["admin"]` e `amr` com `otp` ou `hwk`.
+- **Site** (`/auth/login`, `/auth/callback`, `/auth/logout` no `web/`): sessão num cookie
+  cifrado (AES-GCM) com os tokens; o access token não vai para o navegador. A renovação usa o
+  refresh token rotativo, sem pedir duas vezes o mesmo (duas abas ao mesmo tempo).
+- **App Android**: AppAuth com Custom Tab e PKCE, app público. Tokens no armazenamento privado,
+  fora do backup do Android.
+- **Histórico** (`/api/me/history`): com a conta, as buscas com resultado ficam no backend
+  (RocksDB próprio em `$DATA_DIR/users`, chave = `sub` da conta, até 100 buscas), separado dos
+  logs anônimos do ClickHouse. Ao entrar, as buscas que estavam só no aparelho vão para a conta.
+  Entra no backup do S3. A API aceita access tokens dos apps em `KOBBO_API_AUDIENCES`.
 
 ### Desenvolvendo o admin
 
@@ -528,7 +566,7 @@ Requisições acima de 2 s e travamentos acima de 1 s aparecem no log.
    - `S3_ACCESS_KEY` / `S3_SECRET_KEY`: crie no console do RustFS uma access key só para o crawler, com acesso apenas ao bucket `kobbo-search-warc`.
    - `S3_ENDPOINT` e `CLICKHOUSE_URL`: prefira o nome interno do serviço na rede do Swarm (ex: `http://armazenamento-clickhouse-5ibuz3:8123`). Assim o tráfego não passa pela internet.
 4. **ClickHouse** (opcional): rode `sql/clickhouse.sql` uma vez.
-5. **Domínio** (opcional): defina `HTTP_ADDR=0.0.0.0:8080` e aponte um domínio para a porta 8080. Para o admin, defina também `ADMIN_PASSWORD`.
+5. **Domínio** (opcional): defina `HTTP_ADDR=0.0.0.0:8080` e aponte um domínio para a porta 8080. Para o admin, configure a Conta Kobbo (ver [Conta Kobbo](#conta-kobbo)).
 6. Escale para **1 réplica**: o RocksDB e o índice aceitam um único processo escritor por volume.
 
 O container trata `SIGTERM`: termina as requisições em andamento, fecha e envia o WARC, faz commit do índice e sai.

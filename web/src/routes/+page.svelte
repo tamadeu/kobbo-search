@@ -21,7 +21,15 @@
 </svelte:head>
 
 <div class="app {data.q ? 'serp' : 'home'}">
-	<Sidebar q={data.q} ask={data.ask} {askEnabled} />
+	<Sidebar
+		q={data.q}
+		ask={data.ask}
+		{askEnabled}
+		history={data.history}
+		user={data.user}
+		authEnabled={data.authEnabled}
+		accountUrl={data.accountUrl}
+	/>
 	<main class="wrap">
 		{#if data.q}
 			<header class="rhead">
@@ -37,12 +45,19 @@
 			</header>
 			<Dock q={data.q} ask={data.ask} {askEnabled} />
 			{#if data.search}
-				<Results search={data.search} q={data.q} when={data.when} ask={data.ask} />
+				<Results search={data.search} q={data.q} when={data.when} ask={data.ask} signedIn={!!data.user} />
 			{:else}
 				<p class="card empty">{data.error}</p>
 			{/if}
 		{:else}
-			<Home home={data.home} error={data.error}>
+			<Home
+				home={data.home}
+				error={data.error}
+				history={data.history}
+				user={data.user}
+				authEnabled={data.authEnabled}
+				accountUrl={data.accountUrl}
+			>
 				{#snippet dock()}
 					<Dock q="" ask={data.ask} {askEnabled} />
 				{/snippet}

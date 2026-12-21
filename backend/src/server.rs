@@ -8,6 +8,7 @@
 //! GET /api/suggest?q=   sugestões (buscas populares + completar palavra)
 //! POST /api/click       registro de clique (sendBeacon)
 //! GET /api/answer?q=    resposta com IA em Server-Sent Events (ver answer.rs)
+//! /api/me/*             dados de quem entrou com a Conta Kobbo (ver me_api.rs)
 //! /admin/*              área admin (ver admin.rs)
 
 use anyhow::Result;
@@ -64,6 +65,10 @@ pub struct AppState {
     /// Presente quando a API roda dentro do `crawl` (controles do admin)
     pub crawler: Option<Arc<Crawler>>,
     pub admin: Arc<AdminAuth>,
+    /// Conta Kobbo: valida tokens e faz o login do admin
+    pub accounts: Arc<crate::accounts::Accounts>,
+    /// Histórico de quem entrou (None se o RocksDB `users` não abriu)
+    pub users: Option<Arc<crate::userdata::UserData>>,
     pub ch: ClickHouse,
     pub answer: Option<Arc<AnswerService>>,
     pub entities: Arc<crate::entities::Entities>,
@@ -78,16 +83,29 @@ impl FromRef<AppState> for Arc<SearchService> {
 
 pub async fn serve(
     addr: &str,
+    data_dir: std::path::PathBuf,
     search: Arc<SearchService>,
     crawler: Option<Arc<Crawler>>,
     ch: ClickHouse,
     answer: Option<Arc<AnswerService>>,
     entities: Arc<crate::entities::Entities>,
 ) -> Result<()> {
+    let accounts = Arc::new(crate::accounts::Accounts::new(
+        crate::accounts::AccountsConfig::from_env(),
+    ));
+    let users = match crate::userdata::UserData::open(&data_dir) {
+        Ok(u) => Some(u),
+        Err(e) => {
+            error!("histórico das contas indisponível: {e:#}");
+            None
+        }
+    };
     let state = AppState {
         search,
         crawler,
-        admin: Arc::new(AdminAuth::from_env()),
+        admin: Arc::new(AdminAuth::new(accounts.clone())),
+        accounts,
+        users,
         ch,
         answer,
         entities,
@@ -109,6 +127,7 @@ pub async fn serve(
         .route("/static/{*path}", get(static_file))
         .route("/favicon.ico", get(favicon))
         .merge(crate::admin::routes())
+        .merge(crate::me_api::routes())
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             crate::ratelimit::RateLimiter::from_env(),

@@ -6,8 +6,13 @@
 	import EntityPanel from './EntityPanel.svelte';
 	import Related from './Related.svelte';
 
-	let { search, q, when = '', ask = false }: { search: SearchResponse; q: string; when?: string; ask?: boolean } =
-		$props();
+	let {
+		search,
+		q,
+		when = '',
+		ask = false,
+		signedIn = false
+	}: { search: SearchResponse; q: string; when?: string; ask?: boolean; signedIn?: boolean } = $props();
 	const PERIODS: [string, string][] = [
 		['', 'Qualquer data'],
 		['d', '24 horas'],
@@ -17,9 +22,10 @@
 	];
 	const periodHref = (w: string) => searchHref(q, { when: w || undefined, ia: ask ? 1 : undefined });
 
-	// guarda a busca nas recentes deste aparelho quando houve resultado
+	// sem conta, guarda a busca nas recentes deste aparelho quando houve resultado
+	// (com a Conta Kobbo, quem guarda é o servidor)
 	$effect(() => {
-		if (search.hits.length) saveRecent(q);
+		if (!signedIn && search.hits.length) saveRecent(q);
 	});
 
 	function click(url: string, pos: number) {

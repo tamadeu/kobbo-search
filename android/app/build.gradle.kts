@@ -20,6 +20,9 @@ android {
         versionCode = (System.getenv("KOBBO_VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("KOBBO_VERSION_NAME") ?: "1.0.0"
         buildConfigField("String", "API_BASE", "\"${System.getenv("KOBBO_API_BASE") ?: "https://search.kobbo.com.br"}\"")
+        // Conta Kobbo (login com AppAuth); a volta do Custom Tab usa o esquema do app
+        buildConfigField("String", "KOBBO_ISSUER", "\"${System.getenv("KOBBO_ISSUER") ?: "https://accounts.kobbo.com.br"}\"")
+        manifestPlaceholders["appAuthRedirectScheme"] = "br.com.kobbo.search"
     }
 
     signingConfigs {
@@ -73,6 +76,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.1")
     implementation("androidx.browser:browser:1.8.0")
+    implementation("net.openid:appauth:0.11.1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:okhttp-sse:4.12.0")

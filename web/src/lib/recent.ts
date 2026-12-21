@@ -1,4 +1,7 @@
-/** Buscas recentes: guardadas só neste aparelho (localStorage). */
+/**
+ * Buscas recentes. Sem conta, ficam só neste aparelho (localStorage). Com a Conta Kobbo,
+ * vêm do servidor (`data.history`); as que estavam no aparelho são levadas para a conta uma vez.
+ */
 const KEY = 'kobbo.recent';
 
 export interface Recent {
@@ -40,6 +43,31 @@ export function clearRecent() {
 	} catch {
 		/* armazenamento indisponível */
 	}
+}
+
+/**
+ * Depois de entrar: leva as buscas deste aparelho para a conta e as apaga daqui.
+ * Devolve true se mandou alguma (a página então recarrega os dados).
+ */
+export async function moveLocalToAccount(): Promise<boolean> {
+	const items = loadRecent();
+	if (!items.length) return false;
+	const r = await fetch('/me/history', {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ items })
+	}).catch(() => null);
+	if (!r?.ok) return false;
+	clearRecent();
+	return true;
+}
+
+/** Remove uma busca (ou todas, sem `q`) do histórico da conta. */
+export async function deleteAccountHistory(q?: string): Promise<boolean> {
+	const r = await fetch(`/me/history${q ? `?${new URLSearchParams({ q })}` : ''}`, { method: 'DELETE' }).catch(
+		() => null
+	);
+	return !!r?.ok;
 }
 
 export function ago(ms: number): string {

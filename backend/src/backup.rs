@@ -4,6 +4,7 @@
 //!   backups/<AAAAMMDDTHHMMSSZ>/rocksdb/...      checkpoint consistente do RocksDB
 //!   backups/<nome>/index-v2/...                 segmentos do Tantivy (após commit)
 //!   backups/<nome>/vectors/...                  índice HNSW + urls.log
+//!   backups/<nome>/users/...                    histórico de quem entra com a Conta Kobbo
 //!   backups/<nome>/vocab.tsv, hostrank.tsv, settings.json
 //!   backups/<nome>/manifest.json                gravado por último: backup completo
 //!
@@ -208,8 +209,9 @@ async fn prune(store: &Store, keep: usize) -> Result<usize> {
 }
 
 /// Pastas/arquivos do DATA_DIR que um restore substitui.
-const RESTORED: [&str; 10] = [
+const RESTORED: [&str; 11] = [
     "rocksdb",
+    crate::userdata::DIR,
     "index-v2",
     "vectors",
     "vocab.tsv",
