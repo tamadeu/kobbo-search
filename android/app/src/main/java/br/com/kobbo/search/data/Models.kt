@@ -29,6 +29,8 @@ data class Hit(
     val title: String = "",
     /** HTML com os termos em <b>, já escapado pelo backend */
     val snippet: String = "",
+    /** fonte externa (ex.: "mojeek"); nulo = índice do Kobbo */
+    val source: String? = null,
 )
 
 @Serializable

@@ -160,6 +160,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/api/activity", get(activity))
         .route("/admin/api/hosts", get(hosts))
         .route("/admin/api/host", get(host_info))
+        .route("/admin/api/mojeek/test", get(mojeek_test))
         .route("/admin/api/action", post(action))
         .route("/admin/api/search", get(search_debug))
         .route("/admin/api/searches", get(searches))
@@ -494,6 +495,7 @@ fn stats_json(st: &AppState) -> serde_json::Value {
                 }
             }
             v["mode"] = "crawl".into();
+            v["mojeek"] = mojeek_json(st);
             v["commoncrawl"] = serde_json::to_value(c.cc.status()).unwrap_or_default();
             v["entities"] = serde_json::to_value(st.entities.status()).unwrap_or_default();
             v["alerts"] = serde_json::to_value(st.monitor.view()).unwrap_or_default();
@@ -505,6 +507,7 @@ fn stats_json(st: &AppState) -> serde_json::Value {
             "version": env!("CARGO_PKG_VERSION"),
             "entities": st.entities.status(),
             "alerts": st.monitor.view(),
+            "mojeek": mojeek_json(st),
         }),
     }
 }
@@ -563,6 +566,65 @@ async fn hosts(State(st): State<AppState>, headers: HeaderMap) -> Response {
             },
         })),
         Err(r) => r,
+    }
+}
+
+fn mojeek_json(st: &AppState) -> serde_json::Value {
+    st.mojeek
+        .as_ref()
+        .map(|m| m.status())
+        .unwrap_or_else(|| json!({ "configured": false }))
+}
+
+#[derive(Deserialize)]
+struct MojeekQ {
+    q: String,
+}
+
+/// Mesma busca no Kobbo e no Mojeek, lado a lado (gasta uma requisição do Mojeek, ou nenhuma
+/// se a busca estiver no cache de 1 hora).
+async fn mojeek_test(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MojeekQ>,
+) -> Response {
+    require!(st, headers);
+    let Some(m) = st.mojeek.clone() else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "Defina MOJEEK_API_KEY para usar o Mojeek.",
+        );
+    };
+    let query = q.q.trim().to_owned();
+    if query.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "informe uma busca");
+    }
+    let (svc, q2) = (st.search.clone(), query.clone());
+    let ours = tokio::task::spawn_blocking(move || svc.search(&q2, 0, 10))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|r| r.hits)
+        .unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    let theirs = m.search(&query, 1, 10).await;
+    let took = t0.elapsed().as_millis() as u64;
+    let row = |url: &str, title: &str, snippet: &str| json!({ "url": url, "title": title, "snippet": snippet });
+    match theirs {
+        Ok(hits) => {
+            let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+            no_store(json!({
+                "query": query,
+                "took_ms": took,
+                "kobbo": ours.iter().map(|h| row(&h.url, &h.title, &h.snippet)).collect::<Vec<_>>(),
+                "mojeek": hits.iter().map(|h| {
+                    let x = crate::server::mojeek_hit(h, &words);
+                    row(&x.url, &x.title, &x.snippet)
+                }).collect::<Vec<_>>(),
+                "status": m.status(),
+            }))
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("Mojeek: {e:#}")),
     }
 }
 
@@ -648,6 +710,32 @@ async fn action(
                 "Defina ALERT_WEBHOOK_URL para receber alertas.",
             )
         };
+    }
+    if b.op == "mojeek_mode" {
+        let Some(m) = &st.mojeek else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "Defina MOJEEK_API_KEY para usar o Mojeek.",
+            );
+        };
+        let Some(mode) = crate::mojeek::Mode::parse(&b.text) else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "modo inválido (off, fallback, blend ou only)",
+            );
+        };
+        m.set_mode(mode);
+        let msg = match mode {
+            crate::mojeek::Mode::Off => "Mojeek desligado.",
+            crate::mojeek::Mode::Fallback => {
+                "Mojeek completa a 1ª página quando o Kobbo traz poucos resultados."
+            }
+            crate::mojeek::Mode::Blend => "Mojeek intercalado com o Kobbo na 1ª página.",
+            crate::mojeek::Mode::Only => {
+                "Busca só com o Mojeek (cada página gasta uma requisição)."
+            }
+        };
+        return no_store(json!({ "ok": true, "message": msg }));
     }
     if b.op == "entities_import" {
         // vale também no modo serve: não depende do crawler

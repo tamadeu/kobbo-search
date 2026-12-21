@@ -284,6 +284,30 @@ andam devagar, mas não param; a sobra vai para as mais altas. A fila do formato
 convertida uma vez, no primeiro start. O painel mostra a fila dividida em alta/média/baixa,
 e `kobbo-search stats` mostra as 8 faixas.
 
+## Mojeek como fonte externa
+
+Com `MOJEEK_API_KEY` definida, a busca pode usar resultados do índice do Mojeek
+(`backend/src/mojeek.rs`, documentação em https://docs.mojeek.com). Os resultados aparecem
+marcados com **via Mojeek** no site e no app.
+
+| Modo | O que faz |
+|---|---|
+| `fallback` (padrão) | completa a 1ª página quando o Kobbo traz menos de `MOJEEK_MIN_RESULTS` (5) resultados |
+| `blend` | intercala Kobbo e Mojeek na 1ª página de toda busca |
+| `only` | só Mojeek (para comparar; cada página gasta uma requisição) |
+| `off` | desligado |
+
+- **Modo:** muda em **Admin → Avaliação → Mojeek**, que também compara uma busca lado a lado
+  (Kobbo × Mojeek). Fica salvo em `$DATA_DIR/mojeek.json`; `MOJEEK_MODE` define o inicial.
+- **Orçamento:** `MOJEEK_MONTHLY_LIMIT` (1000) e `MOJEEK_DAILY_LIMIT` (padrão: o mensal
+  ÷ 30). Passou do limite, ou o Mojeek respondeu "Daily Limit Reached", a busca segue só
+  com o Kobbo até virar o dia.
+- **Cache e índice:** cache de 1 hora (o permitido no plano inicial). Os resultados não
+  entram no índice do Kobbo.
+- **Falhas:** o Mojeek tem 3,5 s para responder; se não responder, a busca sai sem ele.
+  Buscas com filtro de período também ficam só no Kobbo.
+- `MOJEEK_LANG` (PT) e `MOJEEK_REGION` (BR) dão preferência a páginas em português e do Brasil.
+
 ## Semente pelo Common Crawl
 
 **Admin → Painel → Semente pelo Common Crawl** lê o ranking de domínios do grafo de links

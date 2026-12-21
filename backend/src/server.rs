@@ -73,6 +73,8 @@ pub struct AppState {
     pub answer: Option<Arc<AnswerService>>,
     pub entities: Arc<crate::entities::Entities>,
     pub monitor: Arc<crate::monitor::Monitor>,
+    /// fonte externa de resultados (com MOJEEK_API_KEY)
+    pub mojeek: Option<Arc<crate::mojeek::Mojeek>>,
 }
 
 impl FromRef<AppState> for Arc<SearchService> {
@@ -100,6 +102,7 @@ pub async fn serve(
             None
         }
     };
+    let mojeek = crate::mojeek::Mojeek::from_env(Some(data_dir.clone()));
     let state = AppState {
         search,
         crawler,
@@ -110,6 +113,7 @@ pub async fn serve(
         answer,
         entities,
         monitor: crate::monitor::Monitor::from_env(),
+        mojeek,
     };
     state.monitor.spawn(state.clone());
     crate::eval::spawn_after_deploy(state.ch.clone(), state.search.clone());
@@ -192,9 +196,14 @@ async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -
     let page_n = p.page();
     let offset = (page_n - 1) * limit;
     let when = p.when.as_deref().and_then(crate::pubdate::Recency::parse);
-    let r = match run_search(st.search.clone(), p.q.clone(), offset, limit, when).await {
+    let mut r = match run_search(st.search.clone(), p.q.clone(), offset, limit, when).await {
         Ok(r) => r,
         Err(resp) => return resp,
+    };
+    // filtro de período: o Mojeek não sabe a data de publicação do mesmo jeito, fica de fora
+    let external = match (&st.mojeek, when) {
+        (Some(m), None) => mix_mojeek(m, &mut r, &p.q, page_n, offset, limit).await,
+        _ => 0,
     };
     log_search(&st, &r, page_n);
     let first = page_n == 1 && !r.query.is_empty();
@@ -231,8 +240,130 @@ async fn api_search(State(st): State<AppState>, Query(p): Query<SearchParams>) -
             "answer".into(),
             serde_json::json!({ "enabled": enabled, "auto": auto }),
         );
+        if external > 0 {
+            o.insert(
+                "external".into(),
+                serde_json::json!({ "source": "mojeek", "count": external }),
+            );
+        }
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
+}
+
+/// Resultado do Mojeek no formato dos resultados do Kobbo.
+pub fn mojeek_hit(m: &crate::mojeek::MHit, words: &[String]) -> crate::index::Hit {
+    let host = url::Url::parse(&m.url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    crate::index::Hit {
+        url: m.url.clone(),
+        title: if m.title.trim().is_empty() {
+            host.clone()
+        } else {
+            m.title.clone()
+        },
+        host,
+        snippet: crate::mojeek::highlight(&m.desc, words),
+        score: 0.0,
+        bm25: None,
+        semantic: None,
+        published: m.published,
+        quality: None,
+        lang: None,
+        rerank: None,
+        host_rank: 0.0,
+        click_boost: 1.0,
+        relevance: 1.0,
+        source: Some("mojeek"),
+    }
+}
+
+/// Junta resultados do Mojeek conforme o modo. Devolve quantos entraram.
+async fn mix_mojeek(
+    m: &crate::mojeek::Mojeek,
+    r: &mut SearchResults,
+    raw_q: &str,
+    page_n: usize,
+    offset: usize,
+    limit: usize,
+) -> usize {
+    use crate::mojeek::{Mode, dedupe_key};
+    let q = raw_q.trim();
+    let mode = m.mode();
+    let wanted = match mode {
+        Mode::Off => false,
+        Mode::Only => true,
+        Mode::Blend => page_n == 1,
+        Mode::Fallback => page_n == 1 && r.hits.len() < m.min_results,
+    };
+    if !wanted || q.is_empty() || !m.has_budget() {
+        return 0;
+    }
+    let start = if mode == Mode::Only { offset + 1 } else { 1 };
+    let got = match m.search(q, start, limit).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::debug!("Mojeek: {e:#}");
+            return 0;
+        }
+    };
+    let words: Vec<String> = q
+        .split_whitespace()
+        .filter(|w| !w.contains(':'))
+        .map(|w| w.trim_matches('"').to_owned())
+        .collect();
+    let ext: Vec<crate::index::Hit> = got.iter().map(|h| mojeek_hit(h, &words)).collect();
+    let n_ext = ext.len();
+    match mode {
+        Mode::Only => {
+            r.hits = ext;
+            // sem total exato: deixa paginar enquanto a página vier cheia
+            r.total = offset + n_ext + if n_ext >= limit { limit } else { 0 };
+            r.did_you_mean = None;
+            n_ext
+        }
+        Mode::Fallback | Mode::Blend => {
+            let mut seen: std::collections::HashSet<String> =
+                r.hits.iter().map(|h| dedupe_key(&h.url)).collect();
+            let fresh: Vec<crate::index::Hit> = ext
+                .into_iter()
+                .filter(|h| seen.insert(dedupe_key(&h.url)))
+                .collect();
+            let mut added = 0;
+            if mode == Mode::Fallback {
+                for h in fresh {
+                    if r.hits.len() >= limit {
+                        break;
+                    }
+                    r.hits.push(h);
+                    added += 1;
+                }
+            } else {
+                // intercala: Kobbo, Mojeek, Kobbo, Mojeek…
+                let ours = std::mem::take(&mut r.hits);
+                let (mut a, mut b) = (ours.into_iter(), fresh.into_iter());
+                loop {
+                    let x = a.next();
+                    let y = b.next();
+                    if x.is_none() && y.is_none() {
+                        break;
+                    }
+                    if let Some(x) = x {
+                        r.hits.push(x);
+                    }
+                    if let Some(y) = y {
+                        r.hits.push(y);
+                    }
+                }
+                r.hits.truncate(limit.max(10));
+                added = r.hits.iter().filter(|h| h.source.is_some()).count();
+            }
+            r.total = r.total.max(r.hits.len());
+            added
+        }
+        Mode::Off => 0,
+    }
 }
 
 /// Temas de "Explorar por tema" do app: `$DATA_DIR/themes.json` (lista de

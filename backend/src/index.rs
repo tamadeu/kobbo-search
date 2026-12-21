@@ -189,6 +189,9 @@ pub struct Hit {
     pub click_boost: f32,
     /// Multiplicador de relevância textual (palavra exata, domínio, título)
     pub relevance: f32,
+    /// fonte externa do resultado (ex.: "mojeek"); ausente = índice do Kobbo
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -776,6 +779,7 @@ impl SearchService {
                 });
             let rerank = rerank_scores.get(&url).copied();
             res.hits.push(Hit {
+                source: None,
                 rerank,
                 url,
                 host,

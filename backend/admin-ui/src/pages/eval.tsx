@@ -15,6 +15,7 @@ import {
 } from "recharts"
 import { ArrowDownUp, Brain, ClipboardCheck, ExternalLink, Gauge, Loader2, RefreshCw, Search, SearchX, SlidersHorizontal } from "lucide-react"
 import { toast } from "sonner"
+import { MojeekCard } from "@/pages/mojeek-card"
 import { api, type EvalHit, type EvalOverview, type EvalQuery, type EvalRunDetail, type RerankInfo } from "@/lib/api"
 import { cn, fmt } from "@/lib/utils"
 import { PageHeader } from "@/components/layout"
@@ -169,6 +170,7 @@ export default function EvalPage() {
         </div>
 
         <div className="min-w-0 space-y-4">
+          <MojeekCard />
           {e && (
             <RerankCard
               r={e.rerank}

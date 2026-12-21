@@ -235,3 +235,4 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
 .period:hover{color:var(--fg)}
 .period.on{background:var(--fg);border-color:var(--fg);color:var(--bg)}
 .snippet .pub{color:var(--muted)}
+.snippet .via{display:inline-block;margin-right:6px;padding:0 7px;border:1px solid var(--line, #d9dce3);border-radius:999px;font-size:11px;line-height:18px;color:var(--muted);text-decoration:none;vertical-align:1px}

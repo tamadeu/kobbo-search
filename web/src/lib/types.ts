@@ -6,6 +6,8 @@ export interface Hit {
 	snippet: string;
 	/** data de publicação (unix, segundos), quando a página informa */
 	published?: number | null;
+	/** fonte externa (ex.: "mojeek"); ausente = índice do Kobbo */
+	source?: string;
 }
 
 export interface PanelPart {

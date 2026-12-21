@@ -2,6 +2,7 @@ package br.com.kobbo.search.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -103,6 +104,17 @@ fun HitItem(hit: Hit, onOpen: () -> Unit) {
             if (hit.snippet.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
                 Text(snippet, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            }
+            if (hit.source == "mojeek") {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "via Mojeek",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, androidx.compose.foundation.shape.RoundedCornerShape(50))
+                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                )
             }
         }
     }

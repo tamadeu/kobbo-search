@@ -76,6 +76,17 @@ export type Stats = {
     last_bytes: number | null
     last_error: string | null
   }
+  mojeek?: {
+    configured: boolean
+    mode?: string
+    monthly_limit?: number
+    daily_limit?: number
+    used_month?: number
+    used_day?: number
+    day_blocked?: boolean
+    last_error?: string | null
+    last_error_at?: string | null
+  }
   commoncrawl?: {
     running: boolean
     release: string

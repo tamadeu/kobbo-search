@@ -12,6 +12,7 @@ mod eval;
 mod index;
 mod lang;
 mod me_api;
+mod mojeek;
 mod monitor;
 mod parse;
 mod priority;

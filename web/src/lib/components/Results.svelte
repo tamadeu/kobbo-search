@@ -88,7 +88,7 @@
 					<span class="title">{hit.title || hit.url}</span>
 				</a>
 				<p class="snippet">
-					{#if hit.published}<span class="pub">{`${pubDate(hit.published)} — `}</span>{/if}{@html hit.snippet}
+					{#if hit.source === 'mojeek'}<a class="via" href="https://www.mojeek.com/" rel="noopener" title="Resultado do índice do Mojeek">via Mojeek</a>{/if}{#if hit.published}<span class="pub">{`${pubDate(hit.published)} — `}</span>{/if}{@html hit.snippet}
 				</p>
 			</article>
 		{/each}
